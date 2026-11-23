@@ -10,6 +10,7 @@ import eu.mikus.edziennik.data.api.events.ApiTaskAllFinishedEvent
 import eu.mikus.edziennik.data.api.events.ApiTaskErrorEvent
 import eu.mikus.edziennik.data.api.events.ApiTaskFinishedEvent
 import eu.mikus.edziennik.data.api.events.ApiTaskProgressEvent
+import eu.mikus.edziennik.data.api.events.ApiTaskStartedEvent
 import eu.mikus.edziennik.data.api.events.UserActionRequiredEvent
 import eu.mikus.edziennik.data.api.events.requests.ServiceCloseRequest
 import eu.mikus.edziennik.data.api.events.requests.TaskCancelRequest
@@ -128,11 +129,13 @@ class ApiServiceTaskLifecycleTest {
         val errors = mutableListOf<Int?>()
         val progress = mutableListOf<Int>()
         val userActions = mutableListOf<UserActionRequiredEvent>()
+        val started = mutableListOf<Int>()
         @Subscribe fun onFinished(event: ApiTaskFinishedEvent) { finished += event.profileId }
         @Subscribe fun onAllFinished(event: ApiTaskAllFinishedEvent) { allFinished++ }
         @Subscribe fun onError(event: ApiTaskErrorEvent) { errors += event.error.profileId }
         @Subscribe fun onProgress(event: ApiTaskProgressEvent) { progress += event.profileId }
         @Subscribe fun onUserAction(event: UserActionRequiredEvent) { userActions += event }
+        @Subscribe fun onStarted(event: ApiTaskStartedEvent) { started += event.profileId }
     }
 
     private lateinit var controller: ServiceController<ApiService>
@@ -152,6 +155,10 @@ class ApiServiceTaskLifecycleTest {
         controller.destroy()
         EventBus.getDefault().removeAllStickyEvents()
     }
+
+    /** A [ProbeTask] carrying the request `syncProfile` builds with its defaults: a full sync. */
+    private fun sync(profileId: Int, completeOnRun: Boolean = true) =
+        ProbeTask(profileId, EdziennikTask.SyncProfileRequest(), completeOnRun = completeOnRun)
 
     /** Registered non-sticky AFTER the setup a test does not want counted. */
     private fun listen() = EventBus.getDefault().register(events)
@@ -242,6 +249,143 @@ class ApiServiceTaskLifecycleTest {
 
         assertEquals(1, first.runCount)
         assertEquals(0, equal.runCount)
+    }
+
+    /* ---------- items 121, 122: a duplicate is dropped only while its twin is queued or running ---------- */
+
+    /** Item 121: the profile is on the task, not the request, so equal requests for two profiles are
+     *  two pieces of work. */
+    @Test fun `a sync of another profile with equal arguments is not dropped`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        val forA = sync(PROFILE_A)
+        val forB = sync(PROFILE_B)
+        service.onApiTask(forA)
+        service.onApiTask(forB)
+
+        holder.callback!!.onCompleted()
+
+        assertEquals(1, forA.runCount)
+        assertEquals("profile B's refresh must run, not be folded into profile A's", 1, forB.runCount)
+    }
+
+    /** Item 122: once its twin has finished, an equal request is new work. [keeper] holds the service
+     *  open, so the request does not reach the closed-service arm instead. */
+    @Test fun `an equal request enqueued after its twin finished is run`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        val first = sync(PROFILE_B)
+        val keeper = ProbeTask(PROFILE_A)
+        service.onApiTask(first)
+        service.onApiTask(keeper)
+        holder.callback!!.onCompleted()
+        assertEquals("fixture: the twin must have run and finished", 1, first.runCount)
+        assertEquals("fixture: the keeper must be running", 1, keeper.runCount)
+
+        val again = sync(PROFILE_B)
+        service.onApiTask(again)
+        keeper.callback!!.onCompleted()
+
+        assertEquals(1, again.runCount)
+    }
+
+    /**
+     * No terminal event at the drop: the twin is still to run in this open service, and its own
+     * Finished and the drain's AllFinished are the caller's answer. An AllFinished here would clear the
+     * spinner SyncTrigger set with markRefreshing() before the equal sync had even started.
+     */
+    @Test fun `a dropped duplicate is answered by its twin's sync, not before it`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        val first = sync(PROFILE_B)
+        service.onApiTask(first)
+        listen()
+
+        val dup = sync(PROFILE_B)
+        service.onApiTask(dup)
+        assertEquals("no terminal event while the twin is still queued", 0, events.allFinished)
+
+        holder.callback!!.onCompleted()
+
+        assertEquals(0, dup.runCount)
+        assertEquals(1, first.runCount)
+        assertEquals("the twin's finish names the caller's profile", true, PROFILE_B in events.finished)
+        assertEquals("and the drain ends the caller's sync", 1, events.allFinished)
+    }
+
+    /**
+     * A task being cancelled is no twin: its ownership is withdrawn before cancel(), so nothing it
+     * delivers is obeyed. The queue was cleared before that, so this request runs ahead of the
+     * wrap-up. Pins "running" as callbackOwner: `taskRunning` is still this task here.
+     */
+    @Test fun `a request enqueued while the running task is being cancelled is run`() {
+        val running = sync(PROFILE_A, completeOnRun = false)
+        service.onApiTask(running)
+        val again = sync(PROFILE_A)
+        running.onCancel = { service.onApiTask(again) }
+
+        service.onTaskCancelRequest(TaskCancelRequest(-1))
+
+        assertEquals(1, running.cancelCount)
+        assertEquals(1, again.runCount)
+    }
+
+    @Test fun `an equal request delivered while its twin runs is not run again`() {
+        val running = sync(PROFILE_A, completeOnRun = false)
+        service.onApiTask(running)
+        val equal = sync(PROFILE_A)
+        service.onApiTask(equal)
+
+        running.callback!!.onCompleted()
+
+        assertEquals(0, equal.runCount)
+    }
+
+    /**
+     * The fan-out's tasks count as twins. The expanded task is the real `EdziennikTask.syncProfile`:
+     * on the empty test database its prepare() finds no profile and its run() throws on the unset
+     * login store, which runTask() reports - so it starts, fails, and the queue moves on.
+     */
+    @Test fun `a direct sync queued behind an expanded sync of the same profile is not run again`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        listen()
+        service.onApiTask(EdziennikTask.syncProfileList(setOf(PROFILE_B)))
+        val direct = sync(PROFILE_B)
+        service.onApiTask(direct)
+
+        holder.callback!!.onCompleted()
+
+        assertEquals(0, direct.runCount)
+        assertEquals("fixture: the expanded sync must have started", 1, events.started.count { it == PROFILE_B })
+    }
+
+    @Test fun `an expanded sync queued behind a direct sync of the same profile is not run again`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        listen()
+        val direct = sync(PROFILE_B)
+        service.onApiTask(direct)
+        service.onApiTask(EdziennikTask.syncProfileList(setOf(PROFILE_B)))
+
+        holder.callback!!.onCompleted()
+
+        assertEquals(1, direct.runCount)
+        assertEquals("only the direct sync may start for profile B", 1, events.started.count { it == PROFILE_B })
+    }
+
+    /** The double delivery the dedupe was written for, on a request that is never itself queued. */
+    @Test fun `a profile list delivered twice syncs each profile once`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        listen()
+        val list = EdziennikTask.syncProfileList(setOf(PROFILE_B))
+        service.onApiTask(list)
+        service.onApiTask(list)
+
+        holder.callback!!.onCompleted()
+
+        assertEquals(1, events.started.count { it == PROFILE_B })
     }
 
     /* ---------- item 112: a task the service dropped as frozen no longer drives it ---------- */
