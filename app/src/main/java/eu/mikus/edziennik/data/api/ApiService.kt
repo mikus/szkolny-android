@@ -451,6 +451,12 @@ class ApiService : Service() {
      * AllFinished at the drop would end the caller's wait - and the spinner SyncTrigger turns on before
      * it enqueues - before the equal sync had run.
      *
+     * The queue is scanned as a copy, not through an iterator: runTask() removes from it on whichever
+     * thread a task calls back on, an iterator then throws ConcurrentModificationException, and here
+     * that throw comes before the add - the task would be lost, with no terminal event. The request
+     * list this replaces was read with contains(), which reads the backing array and cannot throw;
+     * toTypedArray() copies that array the same way.
+     *
      * Not atomic, like the rest of this service's queue handling (item 125): two concurrent equal
      * enqueues can both pass. And from runTask()'s removeAt(0) until it sets callbackOwner, the task
      * being started is in neither place, so an equal enqueue then is run twice rather than dropped.
@@ -458,7 +464,7 @@ class ApiService : Service() {
     private fun isQueuedOrRunning(task: EdziennikTask): Boolean {
         fun isTwin(other: IApiTask?) =
             other is EdziennikTask && other.profileId == task.profileId && other.request == task.request
-        return isTwin(callbackOwner) || taskQueue.any { isTwin(it) }
+        return isTwin(callbackOwner) || taskQueue.toTypedArray().any { isTwin(it) }
     }
 
     /** Queues a full sync of [profileId] unless an equal one is queued or running; see [isQueuedOrRunning]. */
