@@ -23,6 +23,7 @@ import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,7 +49,10 @@ import org.robolectric.annotation.Config
  *
  * Boots the real [App], like the other `ApiService` tests: `ApiService.app` is
  * `applicationContext as App`. Several tests drain into the real `SzkolnyTask`, inert on the empty
- * test database. Nothing here writes a row: every task overrides `prepare` and `run`, and [Events]
+ * test database. Nothing here writes a row: every task overrides `prepare` and `run` - except the
+ * real `EdziennikTask.syncProfile` a profile-list fan-out creates, whose `prepare()` finds no profile
+ * (those tests assert the row is absent) and whose `run()` then throws on the unset login store before
+ * it touches anything, which runTask() reports as a critical error - and [Events]
  * subscribes to [UserActionRequiredEvent] so `UserActionManager.sendToUser` takes its EventBus branch
  * instead of parking the action in the shared config table.
  */
@@ -122,6 +126,17 @@ class ApiServiceTaskLifecycleTest {
     /** Equal by value, as most of `EdziennikTask`'s request classes are. */
     private data class WeekRequest(val week: Int)
 
+    /** Runs [onEquals] the first time it is compared - the single-threaded stand-in for another thread
+     *  changing the queue while `onApiTask` scans it for a twin. Otherwise equal only to itself. */
+    private class QueueChangingRequest(private val onEquals: () -> Unit) {
+        private var fired = false
+        override fun equals(other: Any?): Boolean {
+            if (!fired) { fired = true; onEquals() }
+            return other === this
+        }
+        override fun hashCode() = 0
+    }
+
     /** POSTING mode, so deliveries land synchronously on the test thread. Public: EventBus invokes
      *  subscribers reflectively, and a private class fails with IllegalAccessException. */
     class Events {
@@ -160,6 +175,11 @@ class ApiServiceTaskLifecycleTest {
     /** A [ProbeTask] carrying the request `syncProfile` builds with its defaults: a full sync. */
     private fun sync(profileId: Int, completeOnRun: Boolean = true) =
         ProbeTask(profileId, EdziennikTask.SyncProfileRequest(), completeOnRun = completeOnRun)
+
+    /** The fan-out tests run the real `EdziennikTask.syncProfile`, which syncs for real if [profileId]
+     *  exists - and every Robolectric suite in this JVM shares one `App.db`. */
+    private fun assertNoProfile(profileId: Int) =
+        assertNull("fixture: profile $profileId must not exist in the shared App.db", App.db.profileDao().getByIdNow(profileId))
 
     /** Registered non-sticky AFTER the setup a test does not want counted. */
     private fun listen() = EventBus.getDefault().register(events)
@@ -348,6 +368,7 @@ class ApiServiceTaskLifecycleTest {
      * login store, which runTask() reports - so it starts, fails, and the queue moves on.
      */
     @Test fun `a direct sync queued behind an expanded sync of the same profile is not run again`() {
+        assertNoProfile(PROFILE_B)
         val holder = ProbeTask(PROFILE_A)
         service.onApiTask(holder)
         listen()
@@ -362,6 +383,7 @@ class ApiServiceTaskLifecycleTest {
     }
 
     @Test fun `an expanded sync queued behind a direct sync of the same profile is not run again`() {
+        assertNoProfile(PROFILE_B)
         val holder = ProbeTask(PROFILE_A)
         service.onApiTask(holder)
         listen()
@@ -377,6 +399,7 @@ class ApiServiceTaskLifecycleTest {
 
     /** The double delivery the dedupe was written for, on a request that is never itself queued. */
     @Test fun `a profile list delivered twice syncs each profile once`() {
+        assertNoProfile(PROFILE_B)
         val holder = ProbeTask(PROFILE_A)
         service.onApiTask(holder)
         listen()
@@ -387,6 +410,27 @@ class ApiServiceTaskLifecycleTest {
         holder.callback!!.onCompleted()
 
         assertEquals(1, events.started.count { it == PROFILE_B })
+    }
+
+    /**
+     * The scan for a twin must not throw when the queue changes under it. runTask() removes from the
+     * queue on whichever thread a task calls back on, and an iterator over the queue then throws
+     * ConcurrentModificationException - before the add, so the task being enqueued was lost, with no
+     * terminal event. The list the scan replaced was read with contains(), which cannot throw. Driven
+     * on one thread: the queued request's equals() enqueues another task in the middle of the scan.
+     */
+    @Test fun `a queue that changes during the duplicate scan does not lose the task being enqueued`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        val sideways = ProbeTask(PROFILE_A, completeOnRun = true)
+        service.onApiTask(ProbeTask(PROFILE_B, QueueChangingRequest { service.onApiTask(sideways) }, completeOnRun = true))
+        val enqueued = ProbeTask(PROFILE_B, completeOnRun = true)
+        service.onApiTask(enqueued)
+
+        holder.callback!!.onCompleted()
+
+        assertEquals("fixture: the queue must have changed during the scan", 1, sideways.runCount)
+        assertEquals(1, enqueued.runCount)
     }
 
     /* ---------- item 112: a task the service dropped as frozen no longer drives it ---------- */
