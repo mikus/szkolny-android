@@ -125,8 +125,9 @@ sealed interface SyncSignal {
      * queue makes any `Syncing` stale by definition. `SyncStatus.onAllFinished` already treats this
      * event as terminal for "a sync is in progress".
      *
-     * It is still not a catch-all for *every* way a sync can end: the `onApiTask` dedupe drop into a
-     * service that is still running remains silent, deliberately out of scope. (An enqueue into a
+     * The `onApiTask` dedupe drop into a service that is still running posts nothing itself, on
+     * purpose: it drops a task only while an equal one for the same profile is queued or running, so
+     * that twin's sync and this drain are the dropped caller's answer. (An enqueue into a
      * closed service, duplicate or not, is answered at the top of `onApiTask`, and a task whose
      * `prepare()` throws is reported and skipped by `ApiService.runTask()`.) Everything this doc
      * once called unreachable now posts - a `TaskCancelRequest` ends the whole sync on one tap

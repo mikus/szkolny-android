@@ -125,7 +125,6 @@ class ApiService : Service() {
     private val syncingProfiles = mutableListOf<Profile>()
 
     private var szkolnyTaskFinished = false
-    private val allTaskRequestList = mutableListOf<Any>()
     private val taskQueue = mutableListOf<IApiTask>()
     private val errorList = mutableListOf<ApiError>()
 
@@ -432,6 +431,43 @@ class ApiService : Service() {
         stopSelf()
     }
 
+    /**
+     * Whether [task] would repeat work this service already has: a task for the same profile with an
+     * equal request that is still queued, or is the one this service runs. A duplicate is dropped
+     * only then (items 121, 122).
+     *
+     * Derived from the queue and the running task rather than kept in a list of its own. A task leaves
+     * both by every route - finished, failed, dropped as frozen, cleared by a cancel, thrown out of
+     * prepare() - so none can leave an entry behind to drop a later, equal request. The list this
+     * replaces never forgot one, and was keyed on the request alone, though syncProfile() puts the
+     * profile on the task: one profile's refresh was dropped as a duplicate of another's.
+     *
+     * "Runs" means [callbackOwner], not [taskRunning]: a task being cancelled has already lost
+     * ownership and nothing it delivers is obeyed, so it is no twin for anyone - yet taskRunning still
+     * names it until clearTask().
+     *
+     * The drop posts no terminal event, unlike the closed-service arm in [onApiTask]: the twin is still
+     * to run in this open service, so its Finished and the drain's AllFinished answer the caller. An
+     * AllFinished at the drop would end the caller's wait - and the spinner SyncTrigger turns on before
+     * it enqueues - before the equal sync had run.
+     *
+     * Not atomic, like the rest of this service's queue handling (item 125): two concurrent equal
+     * enqueues can both pass. And from runTask()'s removeAt(0) until it sets callbackOwner, the task
+     * being started is in neither place, so an equal enqueue then is run twice rather than dropped.
+     */
+    private fun isQueuedOrRunning(task: EdziennikTask): Boolean {
+        fun isTwin(other: IApiTask?) =
+            other is EdziennikTask && other.profileId == task.profileId && other.request == task.request
+        return isTwin(callbackOwner) || taskQueue.any { isTwin(it) }
+    }
+
+    /** Queues a full sync of [profileId] unless an equal one is queued or running; see [isQueuedOrRunning]. */
+    private fun enqueueProfileSync(profileId: Int) {
+        val task = EdziennikTask.syncProfile(profileId)
+        if (!isQueuedOrRunning(task))
+            taskQueue += task
+    }
+
     /*    ______               _   ____
          |  ____|             | | |  _ \
          | |____   _____ _ __ | |_| |_) |_   _ ___
@@ -444,31 +480,31 @@ class ApiService : Service() {
         d(TAG, task.toString())
 
         // A closed service runs nothing more, but whoever enqueued this waits for a terminal event and
-        // nothing else will send it. Above the dedupe on purpose: a duplicate returned there before
-        // reaching runTask()'s closed arm, and after a ServiceCloseRequest - which cancels the running
-        // task without clearing it - runTask() itself returns at taskIsRunning, before that arm. The
-        // task is dropped unrun, as it was on both routes before.
+        // nothing else will send it. Above the dedupe on purpose: a ServiceCloseRequest leaves the
+        // queue as it was, so a duplicate of a task still queued there would return at the dedupe
+        // before reaching runTask()'s closed arm; and since the close cancels the running task without
+        // clearing it, runTask() itself returns at taskIsRunning, before that arm. The task is dropped
+        // unrun, as it was on both routes before.
         if (serviceClosed) {
             allCompleted()
             return
         }
 
         if (task is EdziennikTask) {
-            // fix for duplicated tasks, thank you EventBus
-            if (task.request in allTaskRequestList)
-                return
-            allTaskRequestList += task.request
-        }
-
-        if (task is EdziennikTask) {
             when (task.request) {
+                // Each profile's task passes the same check as a direct one: it is the same work as a
+                // direct syncProfile() of that profile, whichever of the two was enqueued first. That
+                // also absorbs a list delivered twice - the list itself is never queued.
                 is EdziennikTask.SyncRequest -> app.db.profileDao().idsForSyncNow.forEach {
-                    taskQueue += EdziennikTask.syncProfile(it)
+                    enqueueProfileSync(it)
                 }
                 is EdziennikTask.SyncProfileListRequest -> task.request.profileList.forEach {
-                    taskQueue += EdziennikTask.syncProfile(it)
+                    enqueueProfileSync(it)
                 }
                 else -> {
+                    // EventBus can deliver one task twice, and a double tap enqueues an equal one.
+                    if (isQueuedOrRunning(task))
+                        return
                     taskQueue += task
                 }
             }

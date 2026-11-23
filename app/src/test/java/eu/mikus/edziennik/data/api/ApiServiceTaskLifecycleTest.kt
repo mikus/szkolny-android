@@ -59,7 +59,8 @@ class ApiServiceTaskLifecycleTest {
     /**
      * Captures the callback it is handed, so the test can fire it later. `request` defaults to a fresh
      * `Any()`, which is equal only to itself, so the dedupe in `onApiTask` never folds two of these
-     * together unless a test hands both the same or an equal request.
+     * together unless a test hands both the same or an equal request, for the same profile, while the
+     * first is still queued or running.
      */
     private class ProbeTask(
         profileId: Int,
