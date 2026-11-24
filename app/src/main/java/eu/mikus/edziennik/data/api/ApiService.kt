@@ -485,7 +485,8 @@ class ApiService : Service() {
      * has committed to is in one of three places from the moment it leaves the queue until it reports
      * finished: [taskQueue], then [taskStarting] while runTask() prepares it, then [callbackOwner]. It
      * leaves all three by every route - finished, failed, dropped as frozen, cleared by a cancel,
-     * thrown out of prepare() - so none can leave an entry behind to drop a later, equal request. The
+     * thrown out of prepare() - so none of them leaves an entry behind to drop a later, equal request;
+     * the last paragraph names the one cross-thread race that briefly can. The
      * list this replaces never forgot one, and was keyed on the request alone, though syncProfile()
      * puts the profile on the task: one profile's refresh was dropped as a duplicate of another's.
      *
@@ -503,8 +504,9 @@ class ApiService : Service() {
      *
      * The drop posts no terminal event, unlike the closed-service arm in [onApiTask]: the twin had not
      * finished when the request came, so whatever ends it answers the caller, followed by the drain's
-     * AllFinished - its Finished; its Error or user action, which it reports while still the owner; or,
-     * if its prepare() throws, the service's own critical error. An AllFinished at the drop would end
+     * AllFinished - its Finished; its Error or user action, which it reports while still the owner; if
+     * its prepare() throws, the service's own critical error; and if it is dropped as frozen or
+     * cancelled, nothing of its own, so the drain alone. An AllFinished at the drop would end
      * the caller's wait - and the spinner SyncTrigger turns on before it enqueues - before the equal
      * sync had run.
      *
