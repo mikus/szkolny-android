@@ -180,12 +180,18 @@ class ApiService : Service() {
             // Withdrawn before the post, not at clearTask(): once it has reported done, this task is no
             // twin for an equal request arriving during the post - that request is new work, queued
             // here and started by the runTask() below (item 143) - and nothing it says is obeyed.
+            // Which is why the post is in a try: a throw from it reaches the task's own catch, whose
+            // report through this callback is now dropped, so the finally must run the queue on first
+            // (item 120's rule - see callbackFor).
             callbackOwner = null
-            EventBus.getDefault().postSticky(ApiTaskFinishedEvent(taskProfileId))
-            clearTask()
+            try {
+                EventBus.getDefault().postSticky(ApiTaskFinishedEvent(taskProfileId))
+            } finally {
+                clearTask()
 
-            notification.setIdle().post()
-            runTask()
+                notification.setIdle().post()
+                runTask()
+            }
         }
 
         override fun onRequiresUserAction(event: UserActionRequiredEvent) {
@@ -277,10 +283,13 @@ class ApiService : Service() {
      * catch reports it through this same onError; markSeenIfMessageGone()'s DAO write, before
      * ownership is withdrawn; and onRequiresUserAction's sendToUser(), outside its try. The last two
      * are unanalysed: whether each stalls depends on what the re-entry does, and ownership is still
-     * held there, so the report is obeyed. Do not widen this check to runTask()'s catch predicate
-     * instead: a late call can land in that same state - ownership withdrawn, nothing running yet, the
-     * next task being prepared - and obeying it there posts a second Finished and starts another task
-     * alongside that one (`a task's second completion while the next task is prepared is ignored`).
+     * held there, so the report is obeyed. onCompleted's Finished post is not among them although it
+     * follows the withdrawal (item 143): its finally runs the queue on before a throw from it can reach
+     * the task (`a throw from the Finished post does not stall the queue`). Do not widen this check to
+     * runTask()'s catch predicate instead: a late call can land in that same state - ownership
+     * withdrawn, nothing running yet, the next task being prepared - and obeying it there posts a second
+     * Finished and starts another task alongside that one (`a task's second completion while the next
+     * task is prepared is ignored`).
      *
      * Not atomic: a call that passes the check just before another thread withdraws ownership still
      * acts. That is a real completion racing a cancel, and the unsynchronised state this service has
@@ -364,12 +373,14 @@ class ApiService : Service() {
 
         // taskStarting is written BEFORE the task leaves the queue, and cleared only AFTER it is the
         // owner: a task moves queue -> taskStarting -> callbackOwner, and isQueuedOrRunning() reads them
-        // in that order, so it never finds the task in none of them.
+        // in that order, so it never finds the task in none of them. The task started is the one
+        // removeAt(0) returns, not the head read before it: a runTask() on another thread may have
+        // taken that head in between (item 125), and starting it here too would run it twice and lose
+        // the task this call removed. For the same reason both clears below touch the mark only while
+        // it is still this task's.
         val task = if (taskQueue.isNotEmpty()) {
-            taskQueue[0].also {
-                taskStarting = it
-                taskQueue.removeAt(0)
-            }
+            taskStarting = taskQueue[0]
+            taskQueue.removeAt(0).also { taskStarting = it }
         } else {
             szkolnyTaskFinished = true
             SzkolnyTask(app, syncingProfiles).also { taskStarting = it }
@@ -386,7 +397,8 @@ class ApiService : Service() {
             taskRunningId = task.taskId
             taskRunning = task
             callbackOwner = task
-            taskStarting = null
+            if (taskStarting === task)
+                taskStarting = null
             taskProfileId = task.profileId
             taskProgress = -1f
             taskProgressText = task.taskName
@@ -500,11 +512,17 @@ class ApiService : Service() {
      * the queue is a CopyOnWriteArrayList. As an ArrayList, an iterator threw
      * ConcurrentModificationException when runTask() removed from it on a callback thread - before the
      * add here, losing the task with no terminal event - and even a copy of its array could miss a
-     * queued twin, because removeAt(0) shifts the array in place while it is copied (measured on JDK 17:
-     * 207 198 of 74.6 M snapshots of a three-task queue lacked a task that never left it).
+     * queued twin, because removeAt(0) shifts the array in place while it is copied (measured on JDK 17;
+     * the figures are in the message of the commit that made the queue copy-on-write).
      *
      * Not atomic, like the rest of this service's queue handling (item 125): two concurrent equal
-     * enqueues can both pass the check and both be queued.
+     * enqueues can both pass the check and both be queued. And [taskStarting] holds one task, so it
+     * covers one start at a time: a second start overlapping it - another thread's runTask() (item
+     * 125), or an unequal task started nested inside a prepare() - hides the first until it becomes the
+     * owner. A removeAt(0) that throws because another thread emptied the queue between the check and
+     * the removal leaves the head marked until the next start replaces the mark or the sync ends - and
+     * whatever emptied it, a cancel's clear() or another runTask()'s removal, goes straight on to do
+     * one or the other itself.
      */
     private fun isQueuedOrRunning(task: EdziennikTask): Boolean {
         fun isTwin(other: IApiTask?) =
