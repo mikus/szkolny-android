@@ -27,6 +27,7 @@ import eu.mikus.edziennik.data.api.task.SzkolnyTask
 import eu.mikus.edziennik.data.db.entity.Profile
 import eu.mikus.edziennik.ext.toApiError
 import eu.mikus.edziennik.utils.Utils.d
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
@@ -125,7 +126,13 @@ class ApiService : Service() {
     private val syncingProfiles = mutableListOf<Profile>()
 
     private var szkolnyTaskFinished = false
-    private val taskQueue = mutableListOf<IApiTask>()
+    /**
+     * Copy-on-write because it is read and written on different threads (EventBus ASYNC, task
+     * callbacks): a published array is never changed in place, so every read sees one whole version of
+     * the queue. An ArrayList's removeAt(0) shifts its array while another thread copies it, and the
+     * copy can miss a task that never left the queue - measured, see [isQueuedOrRunning].
+     */
+    private val taskQueue = CopyOnWriteArrayList<IApiTask>()
     private val errorList = mutableListOf<ApiError>()
 
     private var serviceClosed = false
@@ -141,10 +148,20 @@ class ApiService : Service() {
 
     /**
      * The one task whose callbacks this service obeys; see [callbackFor]. Set by [runTask] as it starts
-     * a task; withdrawn by [clearTask], and by [cancelRunningTask] before it cancels. Volatile: it is
-     * written on EventBus's ASYNC threads and read on whichever thread a task calls back on.
+     * a task; withdrawn by [clearTask], by [cancelRunningTask] before it cancels, and by a completion
+     * before it posts its Finished. Volatile: it is written on EventBus's ASYNC threads and read on
+     * whichever thread a task calls back on.
      */
     @Volatile private var callbackOwner: IApiTask? = null
+
+    /**
+     * The task [runTask] has taken off the queue and is starting, until it becomes [callbackOwner] - or
+     * fails to start. Only for [isQueuedOrRunning]: ownership is taken after prepare() on purpose (a
+     * throw from starting a task is the service's own failure, item 120), so without this the task
+     * would be in neither place the twin check looks while prepare() runs (item 142). Volatile for the
+     * read order [isQueuedOrRunning] relies on.
+     */
+    @Volatile private var taskStarting: IApiTask? = null
     private var taskProgress = -1f
     private var taskProgressText: String? = null
 
@@ -160,6 +177,10 @@ class ApiService : Service() {
         override fun onCompleted() {
             lastEventTime = System.currentTimeMillis()
             d(TAG, "Task $taskRunningId (profile $taskProfileId) finished in ${System.currentTimeMillis()-taskStartTime}")
+            // Withdrawn before the post, not at clearTask(): once it has reported done, this task is no
+            // twin for an equal request arriving during the post - that request is new work, queued
+            // here and started by the runTask() below (item 143) - and nothing it says is obeyed.
+            callbackOwner = null
             EventBus.getDefault().postSticky(ApiTaskFinishedEvent(taskProfileId))
             clearTask()
 
@@ -341,11 +362,17 @@ class ApiService : Service() {
 
         lastEventTime = System.currentTimeMillis()
 
+        // taskStarting is written BEFORE the task leaves the queue, and cleared only AFTER it is the
+        // owner: a task moves queue -> taskStarting -> callbackOwner, and isQueuedOrRunning() reads them
+        // in that order, so it never finds the task in none of them.
         val task = if (taskQueue.isNotEmpty()) {
-            taskQueue.removeAt(0)
+            taskQueue[0].also {
+                taskStarting = it
+                taskQueue.removeAt(0)
+            }
         } else {
             szkolnyTaskFinished = true
-            SzkolnyTask(app, syncingProfiles)
+            SzkolnyTask(app, syncingProfiles).also { taskStarting = it }
         }
 
         task.taskId = ++taskMaximumId
@@ -359,6 +386,7 @@ class ApiService : Service() {
             taskRunningId = task.taskId
             taskRunning = task
             callbackOwner = task
+            taskStarting = null
             taskProfileId = task.profileId
             taskProgress = -1f
             taskProgressText = task.taskName
@@ -388,6 +416,11 @@ class ApiService : Service() {
             // resumes the queue. Dropped while another task runs, which must not be failed for it, and
             // once the sync has ended: a throwing cancel() in onError's critical arm reaches here AFTER
             // its finally already ran the queue to its end.
+            //
+            // A task that failed to start will not run, so it is no twin any more. Cleared only while
+            // the mark is still this task's: a runTask() on another thread may have marked the next.
+            if (taskStarting === task)
+                taskStarting = null
             if (callbackOwner === task || !(taskIsRunning || serviceClosed))
                 taskCallback.onError(e.toApiError(TAG))
             else
@@ -433,41 +466,53 @@ class ApiService : Service() {
 
     /**
      * Whether [task] would repeat work this service already has: a task for the same profile with an
-     * equal request that is still queued, or is the one this service runs. A duplicate is dropped
-     * only then (items 121, 122).
+     * equal request that is still queued, is being started, or is the one this service runs. A
+     * duplicate is dropped only then (items 121, 122, 142).
      *
-     * Derived from the queue and the running task rather than kept in a list of its own. A task leaves
-     * both by every route - finished, failed, dropped as frozen, cleared by a cancel, thrown out of
-     * prepare() - so none can leave an entry behind to drop a later, equal request. The list this
-     * replaces never forgot one, and was keyed on the request alone, though syncProfile() puts the
-     * profile on the task: one profile's refresh was dropped as a duplicate of another's.
+     * Derived from the service's own state rather than kept in a list of its own. A task this service
+     * has committed to is in one of three places from the moment it leaves the queue until it reports
+     * finished: [taskQueue], then [taskStarting] while runTask() prepares it, then [callbackOwner]. It
+     * leaves all three by every route - finished, failed, dropped as frozen, cleared by a cancel,
+     * thrown out of prepare() - so none can leave an entry behind to drop a later, equal request. The
+     * list this replaces never forgot one, and was keyed on the request alone, though syncProfile()
+     * puts the profile on the task: one profile's refresh was dropped as a duplicate of another's.
+     *
+     * The three are read in the order a task moves through them, and runTask() writes each next place
+     * before it clears the previous one. So a read that misses the task in one place comes after the
+     * write that put it in the next, and finds it there. That needs the writes to be visible across
+     * threads: the queue is copy-on-write and the other two are volatile. Without [taskStarting] the
+     * task was in neither place while prepare() ran, and an equal enqueue then was started nested
+     * inside that prepare() and orphaned when the outer frame took ownership back (item 142).
      *
      * "Runs" means [callbackOwner], not [taskRunning]: a task being cancelled has already lost
      * ownership and nothing it delivers is obeyed, so it is no twin for anyone - yet taskRunning still
-     * names it until clearTask().
+     * names it until clearTask(). Likewise a task that has completed: it gives up ownership before it
+     * posts its Finished (item 143), so a request arriving during that post is run, not dropped.
      *
-     * The drop posts no terminal event, unlike the closed-service arm in [onApiTask]: the twin is still
-     * to run in this open service, so its Finished and the drain's AllFinished answer the caller. An
-     * AllFinished at the drop would end the caller's wait - and the spinner SyncTrigger turns on before
-     * it enqueues - before the equal sync had run.
+     * The drop posts no terminal event, unlike the closed-service arm in [onApiTask]: the twin had not
+     * finished when the request came, so whatever ends it answers the caller, followed by the drain's
+     * AllFinished - its Finished; its Error or user action, which it reports while still the owner; or,
+     * if its prepare() throws, the service's own critical error. An AllFinished at the drop would end
+     * the caller's wait - and the spinner SyncTrigger turns on before it enqueues - before the equal
+     * sync had run.
      *
-     * The queue is scanned as a copy, not through an iterator: runTask() removes from it on whichever
-     * thread a task calls back on, an iterator then throws ConcurrentModificationException, and here
-     * that throw comes before the add - the task would be lost, with no terminal event. The request
-     * list this replaces was read with contains(), which reads the backing array and cannot throw;
-     * toTypedArray() copies that array the same way.
+     * The queue is scanned through its iterator, which walks one whole version of it and cannot throw:
+     * the queue is a CopyOnWriteArrayList. As an ArrayList, an iterator threw
+     * ConcurrentModificationException when runTask() removed from it on a callback thread - before the
+     * add here, losing the task with no terminal event - and even a copy of its array could miss a
+     * queued twin, because removeAt(0) shifts the array in place while it is copied (measured on JDK 17:
+     * 207 198 of 74.6 M snapshots of a three-task queue lacked a task that never left it).
      *
      * Not atomic, like the rest of this service's queue handling (item 125): two concurrent equal
-     * enqueues can both pass. And from runTask()'s removeAt(0) until it sets callbackOwner, the task
-     * being started is in neither place, so an equal enqueue then is run twice rather than dropped.
+     * enqueues can both pass the check and both be queued.
      */
     private fun isQueuedOrRunning(task: EdziennikTask): Boolean {
         fun isTwin(other: IApiTask?) =
             other is EdziennikTask && other.profileId == task.profileId && other.request == task.request
-        return isTwin(callbackOwner) || taskQueue.toTypedArray().any { isTwin(it) }
+        return taskQueue.any { isTwin(it) } || isTwin(taskStarting) || isTwin(callbackOwner)
     }
 
-    /** Queues a full sync of [profileId] unless an equal one is queued or running; see [isQueuedOrRunning]. */
+    /** Queues a full sync of [profileId] unless an equal one is queued, starting or running; see [isQueuedOrRunning]. */
     private fun enqueueProfileSync(profileId: Int) {
         val task = EdziennikTask.syncProfile(profileId)
         if (!isQueuedOrRunning(task))
