@@ -155,12 +155,26 @@ class ApiServiceTaskLifecycleTest {
         @Subscribe fun onStarted(event: ApiTaskStartedEvent) { started += event.profileId }
     }
 
-    /** Runs [enqueue] inside the service's post of the first [ApiTaskFinishedEvent] - POSTING mode, so
+    /** Runs [action] inside the service's post of the first [ApiTaskFinishedEvent] - POSTING mode, so
      *  on the posting thread, before the post returns. Public for the reason [Events] gives. */
-    class EnqueueOnFinished(private val enqueue: () -> Unit) {
+    class OnFirstFinished(private val action: () -> Unit) {
         private var fired = false
         @Subscribe fun onFinished(event: ApiTaskFinishedEvent) {
-            if (!fired) { fired = true; enqueue() }
+            if (!fired) { fired = true; action() }
+        }
+    }
+
+    /** Makes the service's post of [ApiTaskFinishedEvent] THROW: private on purpose, so EventBus cannot
+     *  invoke it and throws IllegalStateException out of post() - the one way a test can make that post
+     *  fail, since EventBus swallows what a subscriber itself throws. */
+    private class ThrowingOnFinished {
+        @Subscribe fun onFinished(event: ApiTaskFinishedEvent) {}
+    }
+
+    /** Unregisters [target] when the next task starts, so a [ThrowingOnFinished] fails one post only. */
+    class UnregisterOnStarted(private val target: Any) {
+        @Subscribe fun onStarted(event: ApiTaskStartedEvent) {
+            if (EventBus.getDefault().isRegistered(target)) EventBus.getDefault().unregister(target)
         }
     }
 
@@ -490,7 +504,7 @@ class ApiServiceTaskLifecycleTest {
         val first = sync(PROFILE_A, completeOnRun = false)
         service.onApiTask(first)
         val again = sync(PROFILE_A)
-        val enqueuer = EnqueueOnFinished { service.onApiTask(again) }
+        val enqueuer = OnFirstFinished { service.onApiTask(again) }
         EventBus.getDefault().register(enqueuer)
         try {
             first.callback!!.onCompleted()
@@ -499,6 +513,75 @@ class ApiServiceTaskLifecycleTest {
         }
 
         assertEquals(1, again.runCount)
+    }
+
+    /**
+     * The KDoc's claim for a twin that never starts: a request dropped against a task whose prepare()
+     * throws is answered by the service's own critical error - stamped -1, since no task owned the
+     * service yet - and the drain.
+     */
+    @Test fun `an equal sync dropped against a twin that fails to start is answered by the failure`() {
+        val twin = sync(PROFILE_A, completeOnRun = false)
+        listen()
+
+        service.onApiTask(PrepareHookTask(PROFILE_A, EdziennikTask.SyncProfileRequest()) {
+            service.onApiTask(twin)
+            throw IllegalStateException("simulated Room failure")
+        })
+
+        assertEquals("dropped while its twin was starting", 0, twin.runCount)
+        assertEquals("answered by the service's own failure", listOf<Int?>(-1), events.errors)
+        assertEquals("and by the drain", 1, events.allFinished)
+    }
+
+    /** Item 143's other half: once a task has given up ownership to post its Finished, nothing it says
+     *  is obeyed - here a critical error, which obeyed would cancel it and drive the queue a second time. */
+    @Test fun `a task's own error during its Finished post is ignored`() {
+        val first = ProbeTask(PROFILE_A)
+        service.onApiTask(first)
+        listen()
+        val late = OnFirstFinished { first.callback!!.onError(ApiError("Librus", EXCEPTION_LIBRUS_API_REQUEST)) }
+        EventBus.getDefault().register(late)
+        try {
+            first.callback!!.onCompleted()
+        } finally {
+            EventBus.getDefault().unregister(late)
+        }
+
+        assertEquals("no error is reported for a task that has finished", emptyList<Int?>(), events.errors)
+        assertEquals("nor is it cancelled", 0, first.cancelCount)
+        assertEquals("one Finished for it, then the queue tail", listOf(PROFILE_A, -1), events.finished)
+        assertEquals(1, events.allFinished)
+    }
+
+    /**
+     * Item 120's rule - the service must not throw back into a task before the queue has moved on -
+     * applied to the Finished post, which runs after the completion withdraws ownership (item 143). A
+     * Librus task catches a throw from its completion and reports it through its callback; with
+     * ownership already withdrawn that report is dropped, so the post's failure must not be what stands
+     * between the completion and runTask(). (Owned during the post, as before item 143, the report was
+     * obeyed and ran the queue on.)
+     */
+    @Test fun `a throw from the Finished post does not stall the queue`() {
+        val task = CatchingTask(PROFILE_A, LIBRUS_OPERATION_CATCH)
+        val follower = ProbeTask(PROFILE_B, completeOnRun = true)
+        service.onApiTask(task)
+        service.onApiTask(follower)
+        listen()
+        val thrower = ThrowingOnFinished()
+        val remover = UnregisterOnStarted(thrower)
+        EventBus.getDefault().register(thrower)
+        EventBus.getDefault().register(remover)
+        try {
+            task.complete()
+        } finally {
+            if (EventBus.getDefault().isRegistered(thrower)) EventBus.getDefault().unregister(thrower)
+            EventBus.getDefault().unregister(remover)
+        }
+
+        assertEquals("fixture: the post's throw must reach the task's catch", 1, task.caught)
+        assertEquals("the task queued behind it must still run", 1, follower.runCount)
+        assertEquals("and the sync must end", 1, events.allFinished)
     }
 
     /* ---------- item 112: a task the service dropped as frozen no longer drives it ---------- */
