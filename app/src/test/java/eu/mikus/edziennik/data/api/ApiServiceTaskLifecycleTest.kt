@@ -64,7 +64,7 @@ class ApiServiceTaskLifecycleTest {
      * Captures the callback it is handed, so the test can fire it later. `request` defaults to a fresh
      * `Any()`, which is equal only to itself, so the dedupe in `onApiTask` never folds two of these
      * together unless a test hands both the same or an equal request, for the same profile, while the
-     * first is still queued or running.
+     * first is still queued, being started or running.
      */
     private class ProbeTask(
         profileId: Int,
@@ -90,12 +90,13 @@ class ApiServiceTaskLifecycleTest {
 
     /** Runs [onPrepare] inside runTask()'s `prepare()` call, which comes before the task is made the
      *  running one. Not `ProbeTask`'s subclass: that class is private and final. */
-    private class PrepareHookTask(profileId: Int, private val onPrepare: () -> Unit) :
-        EdziennikTask(profileId, Any()) {
+    private class PrepareHookTask(profileId: Int, request: Any = Any(), private val onPrepare: () -> Unit) :
+        EdziennikTask(profileId, request) {
+        var callback: EdziennikCallback? = null
         var runCount = 0
         override fun prepare(app: App) { taskName = "prepare hook $profileId"; onPrepare() }
         override fun cancel() {}
-        override fun run(app: App, taskCallback: EdziennikCallback) { runCount++ }
+        override fun run(app: App, taskCallback: EdziennikCallback) { runCount++; callback = taskCallback }
     }
 
     /**
@@ -154,6 +155,15 @@ class ApiServiceTaskLifecycleTest {
         @Subscribe fun onStarted(event: ApiTaskStartedEvent) { started += event.profileId }
     }
 
+    /** Runs [enqueue] inside the service's post of the first [ApiTaskFinishedEvent] - POSTING mode, so
+     *  on the posting thread, before the post returns. Public for the reason [Events] gives. */
+    class EnqueueOnFinished(private val enqueue: () -> Unit) {
+        private var fired = false
+        @Subscribe fun onFinished(event: ApiTaskFinishedEvent) {
+            if (!fired) { fired = true; enqueue() }
+        }
+    }
+
     private lateinit var controller: ServiceController<ApiService>
     private val service get() = controller.get()
     private val events = Events()
@@ -195,14 +205,26 @@ class ApiServiceTaskLifecycleTest {
 
     /* ---------- item 108: an enqueue the service will not run still ends the caller's sync ---------- */
 
+    /**
+     * Pins that the closed-service guard in onApiTask sits ABOVE the dedupe. The request must be a real
+     * duplicate for that: its twin is still queued, which only a ServiceCloseRequest leaves behind - it
+     * cancels the running task and closes without clearing the queue. (Item 144: this test's first
+     * version let its twin complete and close the service, so the queue was empty and nothing owned it
+     * when the equal request came; that request was no duplicate, and swapping the two checks left it
+     * green.)
+     */
     @Test fun `a request deduplicated into a finished service still ends the caller's sync`() {
-        service.onApiTask(ProbeTask(PROFILE_A, WeekRequest(1), completeOnRun = true))
+        service.onApiTask(ProbeTask(PROFILE_A))
+        val queued = ProbeTask(PROFILE_A, WeekRequest(1))
+        service.onApiTask(queued)
+        service.onServiceCloseRequest(ServiceCloseRequest())
         listen()
 
         val again = ProbeTask(PROFILE_A, WeekRequest(1), completeOnRun = true)
         service.onApiTask(again)
 
-        assertEquals("the equal request is still not run a second time", 0, again.runCount)
+        assertEquals("fixture: the twin never ran, so it is still queued", 0, queued.runCount)
+        assertEquals("the equal request is still not run", 0, again.runCount)
         assertEquals("but its caller must be told the sync is over", 1, events.allFinished)
     }
 
@@ -431,6 +453,52 @@ class ApiServiceTaskLifecycleTest {
 
         assertEquals("fixture: the queue must have changed during the scan", 1, sideways.runCount)
         assertEquals(1, enqueued.runCount)
+    }
+
+    /* ---------- items 142, 143: a task is a twin from leaving the queue until it reports finished ---------- */
+
+    /**
+     * Item 142. runTask() takes the task off the queue, then prepare()s it, and only then makes it the
+     * owner - on purpose (item 120). An equal sync arriving in between used to find its twin in
+     * neither place: it was started, NESTED inside the first task's prepare() (taskIsRunning was still
+     * false), and the outer frame then took ownership back, orphaning it. Driven on one thread: the
+     * enqueue happens inside prepare(), where another thread's would land.
+     */
+    @Test fun `an equal sync enqueued while its twin is starting is not run`() {
+        val twin = sync(PROFILE_A, completeOnRun = false)
+        val starting = PrepareHookTask(PROFILE_A, EdziennikTask.SyncProfileRequest()) { service.onApiTask(twin) }
+        listen()
+
+        service.onApiTask(starting)
+
+        assertEquals("fixture: the task being started must have run", 1, starting.runCount)
+        assertEquals("an equal sync must not be started while its twin is starting", 0, twin.runCount)
+
+        starting.callback!!.onCompleted()
+
+        assertEquals("nor after it", 0, twin.runCount)
+        assertEquals("the twin's sync and the drain answer the dropped caller", 1, events.allFinished)
+    }
+
+    /**
+     * Item 143. A task that has posted its Finished is done; an equal request arriving during that post
+     * is new work. It used to be dropped against the finished task, which still owned the service until
+     * clearTask(), and since a drop does not call runTask(), nothing ever ran it - its caller was
+     * answered only by the drain's AllFinished.
+     */
+    @Test fun `an equal sync enqueued while its twin reports finished is run`() {
+        val first = sync(PROFILE_A, completeOnRun = false)
+        service.onApiTask(first)
+        val again = sync(PROFILE_A)
+        val enqueuer = EnqueueOnFinished { service.onApiTask(again) }
+        EventBus.getDefault().register(enqueuer)
+        try {
+            first.callback!!.onCompleted()
+        } finally {
+            EventBus.getDefault().unregister(enqueuer)
+        }
+
+        assertEquals(1, again.runCount)
     }
 
     /* ---------- item 112: a task the service dropped as frozen no longer drives it ---------- */
