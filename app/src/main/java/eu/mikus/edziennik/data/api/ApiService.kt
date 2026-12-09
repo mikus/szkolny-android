@@ -392,7 +392,6 @@ class ApiService : Service() {
         // the task this call removed. For the same reason both clears below touch the mark only while
         // it is still this task's.
         val task = if (taskQueue.isNotEmpty()) {
-            taskStarting = taskQueue[0]
             taskQueue.removeAt(0).also { taskStarting = it }
         } else {
             szkolnyTaskFinished = true
