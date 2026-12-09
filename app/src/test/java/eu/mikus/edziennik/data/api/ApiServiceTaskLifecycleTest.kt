@@ -33,6 +33,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 
 /**
@@ -233,6 +234,18 @@ class ApiServiceTaskLifecycleTest {
 
     /** Registered non-sticky AFTER the setup a test does not want counted. */
     private fun listen() = EventBus.getDefault().register(events)
+
+    /** A DAEMON thread: a service that left its lock held must fail a bounded assertion, not keep the
+     *  test JVM alive afterwards on a thread that can never finish. */
+    private fun daemon(body: () -> Unit) = Thread { body() }.apply { isDaemon = true }
+
+    /** The service's task queue. Reflection because nothing exposes it: `taskQueue` is private and the
+     *  only test that needs to read it asserts it ends EMPTY, which no event can say. */
+    private fun queuedTasks(): List<*> =
+        ApiService::class.java.getDeclaredField("taskQueue").let {
+            it.isAccessible = true
+            it.get(service) as List<*>
+        }
 
     /** Starts [old], then lets it go silent past the 30 s freeze limit and enqueues [replacement],
      *  whose `runTask()` drops [old] and starts [replacement]. */
@@ -1025,6 +1038,193 @@ class ApiServiceTaskLifecycleTest {
             // Idempotent. On the fixture-failure path it frees thread 1 from prepare() before the next test.
             release.countDown()
         }
+    }
+
+    /* ---------- item 125: the properties the lock must not break ---------- */
+
+    /**
+     * `ApiService.isQueuedOrRunning`'s KDoc says two concurrent equal enqueues can both pass the twin
+     * check and both be queued; serialised, they cannot. Neither task completes, so whichever thread
+     * takes the lock first leaves the service OPEN and its task the owner - the loser is dropped by the
+     * dedupe, not by onApiTask's closed-service arm, which is what the terminal-event count pins.
+     *
+     * A pin, not a reproduction: unserialised, both threads have to reach the check before either adds
+     * to the queue, which the barrier makes likelier but not certain.
+     */
+    @Test fun `two threads enqueuing an equal sync queue it once`() {
+        val barrier = CyclicBarrier(2)
+        val done = CountDownLatch(2)
+        val one = sync(PROFILE_A, completeOnRun = false)
+        val two = sync(PROFILE_A, completeOnRun = false)
+        listen()
+        val threads = listOf(one, two).map { task ->
+            daemon { barrier.await(10, TimeUnit.SECONDS); service.onApiTask(task); done.countDown() }
+        }
+
+        threads.forEach { it.start() }
+        try {
+            assertTrue("fixture: both threads must return from onApiTask", done.await(10, TimeUnit.SECONDS))
+        } finally {
+            threads.forEach { it.join(10_000) }
+        }
+
+        assertEquals("two concurrent equal syncs must be run once", 1, one.runCount + two.runCount)
+        assertEquals("the service was still open, so the drop is the dedupe's", 0, events.allFinished)
+    }
+
+    /**
+     * Thread 1 is parked inside the service's post of the first [ApiTaskFinishedEvent] - mid-chain,
+     * holding the lock, with three tasks still queued and the completed task's ownership already
+     * withdrawn (item 143). Thread 2 then broadcasts a cancel.
+     *
+     * The chain's last task deliberately does NOT complete. That leaves a running task and an open sync
+     * for the cancel to end, so exactly one terminal event is the right answer however the lock is
+     * granted; were the chain to end the sync itself, the cancel would return through runTask()'s
+     * closed arm, which posts a terminal event of its own and would make the count 2 for a correct
+     * service.
+     *
+     * Unserialised, the cancel runs while thread 1 is parked: it clears the queue - so none of the
+     * three ever runs - and drains to allCompleted(), and thread 1's resumed runTask() then posts a
+     * second terminal event.
+     */
+    @Test fun `a cancel from another thread does not interleave with a synchronous chain`() {
+        val holder = ProbeTask(PROFILE_A)
+        service.onApiTask(holder)
+        val one = ProbeTask(PROFILE_B, completeOnRun = true)
+        val two = ProbeTask(PROFILE_C, completeOnRun = true)
+        val three = ProbeTask(PROFILE_A, completeOnRun = false)
+        service.onApiTask(one)
+        service.onApiTask(two)
+        service.onApiTask(three)
+        listen()
+
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val t1Done = CountDownLatch(1); val t2Done = CountDownLatch(1)
+        val hold = OnFirstFinished { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+        EventBus.getDefault().register(hold)
+        val t1 = daemon { holder.callback!!.onCompleted(); t1Done.countDown() }
+        val t2 = daemon { service.onTaskCancelRequest(TaskCancelRequest(-1)); t2Done.countDown() }
+        var cancelRanWhileHeld = false
+        try {
+            t1.start()
+            assertTrue("fixture: thread 1 must be parked mid-chain", entered.await(10, TimeUnit.SECONDS))
+            t2.start()
+            cancelRanWhileHeld = t2Done.await(1, TimeUnit.SECONDS)
+        } finally {
+            // Idempotent, and on the fixture-failure path it frees thread 1 before the next test.
+            release.countDown()
+            t1.join(10_000)
+            t2.join(10_000)
+            EventBus.getDefault().unregister(hold)
+        }
+        assertTrue("fixture: thread 1 must finish its chain", t1Done.await(10, TimeUnit.SECONDS))
+        assertTrue("fixture: thread 2 must finish its cancel", t2Done.await(10, TimeUnit.SECONDS))
+
+        val held = "(the cancel ran while the chain held the service: $cancelRanWhileHeld)"
+        assertEquals("one ending, one terminal event $held", 1, events.allFinished)
+        assertEquals(
+            "the chain must run whole: a cancel must not clear the queue inside it $held",
+            listOf(1, 1, 1), listOf(one.runCount, two.runCount, three.runCount),
+        )
+        assertEquals("fixture: the cancel ends the sync by cancelling the last task", 1, three.cancelCount)
+        assertEquals("and the queue ends empty", emptyList<Any?>(), queuedTasks())
+    }
+
+    /**
+     * onDestroy's guard reads `serviceClosed` to decide whether anything has told the caller the sync is
+     * over. Thread 1 is parked inside the post of a task's [ApiTaskFinishedEvent] with the queue empty
+     * and the SzkolnyTask tail and allCompleted() still ahead of it, so the flag is still false although
+     * the sync is about to end - the one window in which that guard can be wrong.
+     *
+     * Serialised, main's onDestroy cannot read the flag there: it waits, thread 1 ends the sync, and the
+     * guard sees a settled true. Unserialised it reads false, posts a terminal event, and thread 1's
+     * allCompleted() posts a second.
+     *
+     * Parked in the Finished post rather than in a [LatchedPrepareTask]'s prepare(): a hold in prepare()
+     * leaves a task that will run and keep the service open, so thread 1 never reaches allCompleted()
+     * and neither version posts twice. The releaser's sleep only widens the overlap - too short loses
+     * the race and makes the CONTROL green; it cannot fail a service that holds the lock.
+     */
+    @Test fun `onDestroy does not post a second terminal event for a sync that is ending`() {
+        val task = ProbeTask(PROFILE_A)
+        service.onApiTask(task)
+        listen()
+
+        val entered = CountDownLatch(1); val release = CountDownLatch(1); val t1Done = CountDownLatch(1)
+        val hold = OnFirstFinished { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+        EventBus.getDefault().register(hold)
+        val t1 = daemon { task.callback!!.onCompleted(); t1Done.countDown() }
+        val releaser = daemon { Thread.sleep(300); release.countDown() }
+        var destroyMs = 0L
+        try {
+            t1.start()
+            assertTrue("fixture: thread 1 must be parked in the ending sync", entered.await(10, TimeUnit.SECONDS))
+            releaser.start()
+            val start = System.currentTimeMillis()
+            controller.destroy()
+            destroyMs = System.currentTimeMillis() - start
+        } finally {
+            release.countDown()
+            t1.join(10_000)
+            releaser.join(10_000)
+            EventBus.getDefault().unregister(hold)
+        }
+        assertTrue("fixture: thread 1 must end its sync", t1Done.await(10, TimeUnit.SECONDS))
+
+        assertEquals(
+            "one terminal event for a sync that ended on another thread (onDestroy waited ${destroyMs}ms)",
+            1, events.allFinished,
+        )
+    }
+
+    /**
+     * Item 146: a task enqueued from inside another task's prepare() is started NESTED, because
+     * taskIsRunning is still false there, and the outer frame then takes ownership back and orphans it.
+     * The lock is reentrant, so it neither deadlocks on that re-entry nor changes it - item 146 is a
+     * different item and is still open, and this pins that the lock did not quietly close it. The
+     * requests are unequal, so the dedupe of item 142 is not what answers here.
+     */
+    @Test fun `a task enqueued from inside prepare still starts nested`() {
+        val nested = ProbeTask(PROFILE_B)
+        var ranInsidePrepare = -1
+        val outer = PrepareHookTask(PROFILE_A) {
+            service.onApiTask(nested)
+            ranInsidePrepare = nested.runCount
+        }
+        listen()
+
+        service.onApiTask(outer)
+
+        assertEquals("the enqueued task still starts inside prepare(), as item 146 describes", 1, ranInsidePrepare)
+        assertEquals("fixture: the outer task still runs, taking ownership back", 1, outer.runCount)
+
+        nested.callback!!.onCompleted()
+
+        assertEquals("and the nested task is still orphaned: nothing it says is obeyed", emptyList<Int>(), events.finished)
+    }
+
+    /**
+     * runTask()'s catch reports a throw from prepare() and drains the sync, all inside onApiTask's
+     * `withLock` - which releases in a `finally`. Nothing pinned that release, and a hand-rolled
+     * lock()/unlock() pair in its place would hang every later caller. A second onApiTask, from another
+     * thread so that it has to take the lock itself, must still run: here into the closed-service arm
+     * the drain left behind, which answers it with a terminal event of its own.
+     *
+     * Bounded, and the thread is a daemon: a lock left held must fail an assertion, not hang the suite.
+     */
+    @Test fun `a throw from prepare releases the lock`() {
+        listen()
+        runCatching {
+            service.onApiTask(PrepareHookTask(PROFILE_A) { throw IllegalStateException("simulated Room failure") })
+        }
+        assertEquals("fixture: the throw is reported as the service's own", listOf<Int?>(-1), events.errors)
+        assertEquals("fixture: and it drains the sync, closing the service", 1, events.allFinished)
+
+        val done = CountDownLatch(1)
+        daemon { service.onApiTask(ProbeTask(PROFILE_B)); done.countDown() }.start()
+
+        assertTrue("a throw from prepare must not leave the lock held", done.await(10, TimeUnit.SECONDS))
+        assertEquals("and that enqueue must have run: the closed service answers it", 2, events.allFinished)
     }
 
     private companion object {
