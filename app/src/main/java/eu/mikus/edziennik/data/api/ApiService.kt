@@ -136,9 +136,12 @@ class ApiService : Service() {
      * happens with [lock] held, which closes that CROSS-thread race by itself (item 125) - and
      * only that one. [lock] is reentrant, so the twin scan in [isQueuedOrRunning] can still be
      * re-entered on its own thread, from a request's equals(), and the queue modified under the
-     * iterator it is walking. As a mutableListOf that throws ConcurrentModificationException and
-     * loses the task being enqueued: `a queue that changes during the duplicate scan does not lose
-     * the task being enqueued` still fails against that mutant (measured, item 125).
+     * iterator it is walking - but no production request's equals() does that, traced at
+     * [isQueuedOrRunning], where the trace lives; only a test request reaches the shape. In it a
+     * mutableListOf throws ConcurrentModificationException and loses the task being enqueued:
+     * `a queue that changes during the duplicate scan does not lose the task being enqueued` still
+     * fails against that mutant (measured, item 125). So this is insurance against that shape
+     * rather than against a traced production path - and in that shape the only thing in the way.
      */
     private val taskQueue = CopyOnWriteArrayList<IApiTask>()
     private val errorList = mutableListOf<ApiError>()
@@ -182,7 +185,9 @@ class ApiService : Service() {
      * the list is not exhaustive) is reached only from one of them, so it runs with the lock held
      * and takes none of its own. The remaining lifecycle callbacks - onCreate, onStartCommand,
      * onBind - are platform entry points reached from none of the nine: they take no lock and must
-     * not touch task state.
+     * not touch task state. They do touch [notification], which is not task state but is shared:
+     * serviceClosed's setter writes it under the lock while onCreate and onStartCommand read and
+     * mutate it without. That race predates this change and is unchanged by it.
      *
      * Reentrant because a task calls back synchronously on the thread that is running it, so the
      * callbackFor sites re-enter: runTask() -> task.run() -> callback -> onCompleted -> clearTask() ->
@@ -202,7 +207,8 @@ class ApiService : Service() {
      * reaches the tail - not a service close - holds the lock across that pipeline.
      * Which is longer was measured, on a device (item 125): the flush is 39.2 ms median and
      * 142.8 ms max (n=16), the SzkolnyTask pipeline 10.8 ms median and 32.9 ms max (n=5), so the
-     * flush dominates roughly 4:1 on both - but that run had the radio off, which is not neutral
+     * flush dominates on both - 3.6:1 on the medians, 4.3:1 on the maxima - but that run had the
+     * radio off, which is not neutral
      * between the two paths: nothing was fetched, so saveData() wrote back less than it would and
      * SzkolnyTask had no new rows to notify on. The ratio is bounded in neither direction; it is a
      * shape, not a constant. Before the lock onDestroy never waited. Weigh that before adding a
@@ -600,10 +606,13 @@ class ApiService : Service() {
      * modification of the queue, because it is reentrant: a request's equals(), called from the
      * scan below, could re-enter onApiTask and add to the queue under this very iterator. No
      * production request's equals() does, traced: every type in EdziennikTask's request list is
-     * either a plain class, so identity equality, or a data class, and none of the field types a
-     * data one holds overrides equals() - MessageFull, AnnouncementFull, EventFull, LoginStore and
-     * Teacher are all plain classes, FeatureType is an enum, and the rest are String, Int/Long and
-     * Gson's JsonObject. AttachmentGetRequest.owner is typed Any, but every call site passes a
+     * either a plain class, so identity equality, or a data class, and no field type a data one
+     * holds has an equals() that can run this app's own code - MessageFull, AnnouncementFull,
+     * EventFull, LoginStore and Teacher are all plain classes, so identity; FeatureType is an enum;
+     * and the rest are String, boxed Int/Long, Gson's JsonObject and, in three of the eight,
+     * Set wrappers of those. Those last do override equals(), but compare values only - JsonObject
+     * its members map, a Set its elements, which are the identity-compared types just named - so
+     * none of them calls out. AttachmentGetRequest.owner is typed Any, but every call site passes a
      * MessageFull or an EventFull (AttachmentsView.init, from MessageReadScreen and
      * EventDetailsDialog). Only a test request has that equals() - `a queue that changes during the
      * duplicate scan does not lose the task being enqueued`, which still fails with a
