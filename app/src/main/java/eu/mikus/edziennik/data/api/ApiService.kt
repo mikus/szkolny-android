@@ -134,7 +134,8 @@ class ApiService : Service() {
      * removeAt(0) shifts its array while another thread copies it, and the copy can miss a task that
      * never left the queue - measured, see [isQueuedOrRunning]. Every access now happens with [lock]
      * held, which closes that race by itself (item 125); the copy-on-write list stays because it costs
-     * nothing at this size and keeps a read that ever escaped the lock on one whole version of the queue.
+     * nothing at this size and keeps a read that ever escaped the lock on one whole version of the
+     * queue.
      */
     private val taskQueue = CopyOnWriteArrayList<IApiTask>()
     private val errorList = mutableListOf<ApiError>()
@@ -173,12 +174,25 @@ class ApiService : Service() {
     /**
      * Serialises this service's task state (item 125). It is held by the nine entry points - [onApiTask],
      * [onTaskCancelRequest], [onServiceCloseRequest], [onDestroy] and the five methods of the callback
-     * [callbackFor] returns - and every other method (runTask, clearTask, allCompleted, isQueuedOrRunning,
-     * cancelRunningTask, checkIfTaskFrozen) is reached only from one of them, so it runs with the lock
-     * held and takes none of its own. Reentrant because the service re-enters itself synchronously on one
-     * thread: runTask() -> task.run() -> callback -> onCompleted -> clearTask() -> runTask(). It orders
-     * this service's transitions only: it does not make Data.saveData() atomic, does not make the provider
-     * layer thread-safe, and a task enqueued from inside prepare() still starts nested (item 146).
+     * [callbackFor] returns. Every other method that touches task state (runTask, clearTask,
+     * allCompleted, isQueuedOrRunning, cancelRunningTask, checkIfTaskFrozen) is reached only from one
+     * of them, so it runs with the lock held and takes none of its own. The remaining lifecycle
+     * callbacks - onCreate, onStartCommand, onBind - are platform entry points reached from none of the
+     * nine: they take no lock and must not touch task state.
+     *
+     * Reentrant because a task calls back synchronously on the thread that is running it, so the
+     * callbackFor sites re-enter: runTask() -> task.run() -> callback -> onCompleted -> clearTask() ->
+     * runTask(). (onApiTask is ThreadMode.ASYNC, so an enqueue posted through EventBus runs on a pool
+     * thread and waits for the lock; the pinned nested start below calls onApiTask directly on one
+     * thread, and no production path to it has been traced.)
+     *
+     * It orders this service's transitions only. It does not make Data.saveData() atomic, does not make
+     * the provider layer thread-safe, and a task enqueued from inside prepare() on the same thread still
+     * starts nested (item 146). It also has a cost: onDestroy is a main-thread lock site, so it can now
+     * block behind cancelRunningTask() -> Data.saveData(), the multi-DAO flush that onTaskCancelRequest
+     * or onServiceCloseRequest reach under the lock on an ASYNC thread. That flush is the longest
+     * critical section here, not an enqueue; before the lock onDestroy never waited. Weigh that before
+     * adding a tenth lock site, especially one on the main thread.
      */
     private val lock = ReentrantLock()
     private var taskProgress = -1f
@@ -202,7 +216,8 @@ class ApiService : Service() {
             // that request cannot arrive during the post: it waits at onApiTask and enters only after the
             // runTask() below has run the queue on. If that drained the queue the closed-service guard
             // drops it, and the drop still posts AllFinished through allCompleted(), so the caller's
-            // spinner is not stranded. The ordering stays, for the next point.
+            // spinner is not stranded. The ordering stays for the point below: nothing this task says is obeyed
+            // once it has reported done.
             // Which is why the post is in a try: a throw from it reaches the task's own catch, whose
             // report through this callback is now dropped, so the finally must run the queue on first
             // (item 120's rule - see callbackFor).
@@ -317,7 +332,8 @@ class ApiService : Service() {
      * The check and the act are one: each method below holds [lock] across both, so a call that passes
      * the check cannot have ownership withdrawn by another thread before it acts, and a real completion
      * racing a cancel is decided by which takes the lock first (item 125). Before the lock this was not
-     * atomic. It does not stop a callback re-entering on its own thread; that is the reentrancy above.
+     * atomic. It does not stop a callback re-entering on its own thread: [lock] is reentrant for the
+     * synchronous runTask() -> task.run() -> callback chain described on it.
      */
     private fun callbackFor(task: IApiTask) = object : EdziennikCallback {
         private fun obeyed(what: String): Boolean {
@@ -405,15 +421,17 @@ class ApiService : Service() {
 
         lastEventTime = System.currentTimeMillis()
 
-        // taskStarting is written BEFORE the task leaves the queue, and cleared only AFTER it is the
-        // owner: a task moves queue -> taskStarting -> callbackOwner, and isQueuedOrRunning() reads them
-        // in that order, so it never finds the task in none of them - which matters to an enqueue made on
-        // this thread from inside prepare() (item 142). The task started is the one removeAt(0) returns.
-        // Before [lock] it had to be, because a runTask() on another thread could take the head between
-        // the isNotEmpty() and the removal (item 125); that interleaving can no longer happen, since the
-        // two are one critical section, and the return value is still the task that left the queue.
-        // Both clears below touch the mark only while it is still this task's: now that is always so, and
-        // the check is kept as a guard whose old reason is gone, not removed with it.
+        // A task moves queue -> taskStarting -> callbackOwner, and isQueuedOrRunning() reads them in that
+        // order, so it never finds the task in none of them - which matters to an enqueue made on this
+        // thread from inside prepare() (item 142). The mark is taken from removeAt(0)'s own return value
+        // in the same expression, so there is no point between leaving the queue and being marked that
+        // another caller could observe; it is cleared only AFTER the task is the owner. The task started
+        // is the one removeAt(0) returns, not the head read before it: before [lock], a runTask() on
+        // another thread could take that head in between (item 125), and starting it here too would have
+        // run it twice and lost the task this call removed. That interleaving is gone - the isNotEmpty()
+        // and the removal are one critical section - but the value started is still the one removed.
+        // Both clears below touch the mark only while it is still this task's, and are not redundant:
+        // see the catch.
         val task = if (taskQueue.isNotEmpty()) {
             taskQueue.removeAt(0).also { taskStarting = it }
         } else {
@@ -465,10 +483,12 @@ class ApiService : Service() {
             // its finally already ran the queue to its end.
             //
             // A task that failed to start will not run, so it is no twin any more. Cleared only while
-            // the mark is still this task's. Before [lock] another thread's runTask() could have marked
-            // the next task by now; it cannot, since this whole method runs with the lock held, so the
-            // condition is always true here. Kept anyway: it costs nothing, and it is what stays safe if
-            // a start ever nests (item 146).
+            // the mark is still this task's, and that is not always so. If prepare() threw it is (the try
+            // never reached its clear). If anything after the try's clear threw - run(), the
+            // notification post - the mark is already null, so this is false and leaves it alone. And a
+            // start nested inside prepare() (item 146, open) overwrites the mark with its own task, which
+            // this clear must not wipe. [lock] removed another thread's runTask() as a cause; these two
+            // remain, so the guard is load-bearing. The same holds for the try's own clear above.
             if (taskStarting === task)
                 taskStarting = null
             if (callbackOwner === task || !(taskIsRunning || serviceClosed))
@@ -524,17 +544,17 @@ class ApiService : Service() {
      * finished: [taskQueue], then [taskStarting] while runTask() prepares it, then [callbackOwner]. It
      * leaves all three by every route - finished, failed, dropped as frozen, cleared by a cancel,
      * thrown out of prepare() - so none of them leaves an entry behind to drop a later, equal request;
-     * the last paragraph names the one start that can hide a task. The
-     * list this replaces never forgot one, and was keyed on the request alone, though syncProfile()
-     * puts the profile on the task: one profile's refresh was dropped as a duplicate of another's.
+     * the last paragraph names the one start that can hide a task. The list
+     * this replaces never forgot one, and was keyed on the request alone, though syncProfile() puts the
+     * profile on the task: one profile's refresh was dropped as a duplicate of another's.
      *
      * The three are read in the order a task moves through them, and runTask() writes each next place
      * before it clears the previous one. So a read that misses the task in one place comes after the
      * write that put it in the next, and finds it there. That needs the writes to be visible across
      * threads, which [lock] now gives every caller; the queue being copy-on-write and the other two
-     * volatile is defence in depth. Without [taskStarting] the
-     * task was in neither place while prepare() ran, and an equal enqueue then was started nested
-     * inside that prepare() and orphaned when the outer frame took ownership back (item 142).
+     * volatile is defence in depth. Without [taskStarting] the task was in neither place while prepare()
+     * ran, and an equal enqueue then was started nested inside that prepare() and orphaned when the
+     * outer frame took ownership back (item 142).
      *
      * "Runs" means [callbackOwner], not [taskRunning]: a task being cancelled has already lost
      * ownership and nothing it delivers is obeyed, so it is no twin for anyone - yet taskRunning still
