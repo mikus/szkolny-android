@@ -1250,8 +1250,11 @@ class ApiServiceTaskLifecycleTest {
      * the closed-service arm.
      *
      * Bounded, and the thread is a daemon: a lock left held must fail an assertion, not hang the suite.
+     *
+     * Named for the throw that reaches the boundary, which is the notification's and not the
+     * prepare() that provokes it - the prepare throw is only how the test gets into the critical arm.
      */
-    @Test fun `a throw from prepare releases the lock`() {
+    @Test fun `a throw escaping the locked region does not leave the lock held`() {
         controller.destroy()
         EventBus.getDefault().removeAllStickyEvents()
         mockkConstructor(EdziennikNotification::class)
@@ -1272,7 +1275,7 @@ class ApiServiceTaskLifecycleTest {
             val done = CountDownLatch(1)
             daemon { service.onApiTask(again); done.countDown() }.start()
 
-            assertTrue("a throw out of the lock must not leave it held", done.await(10, TimeUnit.SECONDS))
+            assertTrue("a throw escaping the locked region must not leave the lock held", done.await(10, TimeUnit.SECONDS))
             assertEquals("and the enqueue that took the lock next must have run", 1, again.runCount)
         } finally {
             unmockkConstructor(EdziennikNotification::class)
