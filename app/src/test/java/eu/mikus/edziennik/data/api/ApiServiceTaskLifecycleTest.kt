@@ -1007,18 +1007,24 @@ class ApiServiceTaskLifecycleTest {
         val a = LatchedPrepareTask(PROFILE_A, Any(), entered, release)
         val b = ProbeTask(PROFILE_B, Any(), completeOnRun = false)
         val t1 = Thread { service.onApiTask(a) }
-        t1.start()
-        assertTrue("fixture: thread 1 must reach A's prepare()", entered.await(10, TimeUnit.SECONDS))
         val t2 = Thread { service.onApiTask(b); t2Done.countDown() }
-        t2.start()
-        val finishedWhileHeld = t2Done.await(3, TimeUnit.SECONDS)
-        val bRunsWhileHeld = b.runCount
-        release.countDown(); t1.join(10_000); t2.join(10_000)
-        assertEquals(
-            "a task must not be started while another thread is starting one" +
-                " (thread 2 ran to completion while thread 1 held the start: $finishedWhileHeld)",
-            0, bRunsWhileHeld,
-        )
+        try {
+            t1.start()
+            assertTrue("fixture: thread 1 must reach A's prepare()", entered.await(10, TimeUnit.SECONDS))
+            t2.start()
+            val finishedWhileHeld = t2Done.await(3, TimeUnit.SECONDS)
+            val bRunsWhileHeld = b.runCount
+            release.countDown(); t1.join(10_000); t2.join(10_000)
+            assertEquals(
+                "a task must not be started while another thread is starting one" +
+                    " (thread 2 ran to completion while thread 1 held the start: $finishedWhileHeld)",
+                0, bRunsWhileHeld,
+            )
+            assertTrue("thread 2 must return from onApiTask", t2Done.await(10, TimeUnit.SECONDS))
+        } finally {
+            // Idempotent. On the fixture-failure path it frees thread 1 from prepare() before the next test.
+            release.countDown()
+        }
     }
 
     private companion object {
