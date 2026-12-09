@@ -30,6 +30,8 @@ import eu.mikus.edziennik.utils.Utils.d
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -162,6 +164,7 @@ class ApiService : Service() {
      * read order [isQueuedOrRunning] relies on.
      */
     @Volatile private var taskStarting: IApiTask? = null
+    private val lock = ReentrantLock()
     private var taskProgress = -1f
     private var taskProgressText: String? = null
 
@@ -303,19 +306,29 @@ class ApiService : Service() {
             return false
         }
         override fun onCompleted() {
-            if (obeyed("a completion")) taskCallback.onCompleted()
+            lock.withLock {
+                if (obeyed("a completion")) taskCallback.onCompleted()
+            }
         }
         override fun onRequiresUserAction(event: UserActionRequiredEvent) {
-            if (obeyed("a user action ($event)")) taskCallback.onRequiresUserAction(event)
+            lock.withLock {
+                if (obeyed("a user action ($event)")) taskCallback.onRequiresUserAction(event)
+            }
         }
         override fun onError(apiError: ApiError) {
-            if (obeyed("an error ($apiError)")) taskCallback.onError(apiError)
+            lock.withLock {
+                if (obeyed("an error ($apiError)")) taskCallback.onError(apiError)
+            }
         }
         override fun onProgress(step: Float) {
-            if (obeyed("progress")) taskCallback.onProgress(step)
+            lock.withLock {
+                if (obeyed("progress")) taskCallback.onProgress(step)
+            }
         }
         override fun onStartProgress(stringRes: Int) {
-            if (obeyed("progress")) taskCallback.onStartProgress(stringRes)
+            lock.withLock {
+                if (obeyed("progress")) taskCallback.onStartProgress(stringRes)
+            }
         }
     }
 
@@ -547,95 +560,101 @@ class ApiService : Service() {
          |______\_/ \___|_| |_|\__|____/ \__,_|__*/
     @Subscribe(sticky = true, threadMode = ThreadMode.ASYNC)
     fun onApiTask(task: IApiTask) {
-        EventBus.getDefault().removeStickyEvent(task)
-        d(TAG, task.toString())
+        lock.withLock {
+            EventBus.getDefault().removeStickyEvent(task)
+            d(TAG, task.toString())
 
-        // A closed service runs nothing more, but whoever enqueued this waits for a terminal event and
-        // nothing else will send it. Above the dedupe on purpose: a ServiceCloseRequest leaves the
-        // queue as it was, so a duplicate of a task still queued there would return at the dedupe
-        // before reaching runTask()'s closed arm; and since the close cancels the running task without
-        // clearing it, runTask() itself returns at taskIsRunning, before that arm. The task is dropped
-        // unrun, as it was on both routes before.
-        if (serviceClosed) {
-            allCompleted()
-            return
-        }
+            // A closed service runs nothing more, but whoever enqueued this waits for a terminal event and
+            // nothing else will send it. Above the dedupe on purpose: a ServiceCloseRequest leaves the
+            // queue as it was, so a duplicate of a task still queued there would return at the dedupe
+            // before reaching runTask()'s closed arm; and since the close cancels the running task without
+            // clearing it, runTask() itself returns at taskIsRunning, before that arm. The task is dropped
+            // unrun, as it was on both routes before.
+            if (serviceClosed) {
+                allCompleted()
+                return
+            }
 
-        if (task is EdziennikTask) {
-            when (task.request) {
-                // Each profile's task passes the same check as a direct one: it is the same work as a
-                // direct syncProfile() of that profile, whichever of the two was enqueued first. That
-                // also absorbs a list delivered twice - the list itself is never queued.
-                is EdziennikTask.SyncRequest -> app.db.profileDao().idsForSyncNow.forEach {
-                    enqueueProfileSync(it)
-                }
-                is EdziennikTask.SyncProfileListRequest -> task.request.profileList.forEach {
-                    enqueueProfileSync(it)
-                }
-                else -> {
-                    // EventBus can deliver one task twice, and a double tap enqueues an equal one.
-                    if (isQueuedOrRunning(task))
-                        return
-                    taskQueue += task
+            if (task is EdziennikTask) {
+                when (task.request) {
+                    // Each profile's task passes the same check as a direct one: it is the same work as a
+                    // direct syncProfile() of that profile, whichever of the two was enqueued first. That
+                    // also absorbs a list delivered twice - the list itself is never queued.
+                    is EdziennikTask.SyncRequest -> app.db.profileDao().idsForSyncNow.forEach {
+                        enqueueProfileSync(it)
+                    }
+                    is EdziennikTask.SyncProfileListRequest -> task.request.profileList.forEach {
+                        enqueueProfileSync(it)
+                    }
+                    else -> {
+                        // EventBus can deliver one task twice, and a double tap enqueues an equal one.
+                        if (isQueuedOrRunning(task))
+                            return
+                        taskQueue += task
+                    }
                 }
             }
+            else {
+                taskQueue += task
+            }
+            d(TAG, "EventBus received an IApiTask: $task")
+            d(TAG, "Current queue:")
+            taskQueue.forEach {
+                d(TAG, "  - $it")
+            }
+            runTask()
         }
-        else {
-            taskQueue += task
-        }
-        d(TAG, "EventBus received an IApiTask: $task")
-        d(TAG, "Current queue:")
-        taskQueue.forEach {
-            d(TAG, "  - $it")
-        }
-        runTask()
     }
 
     @Subscribe(sticky = true, threadMode = ThreadMode.ASYNC)
     fun onTaskCancelRequest(request: TaskCancelRequest) {
-        EventBus.getDefault().removeStickyEvent(request)
-        d(TAG, request.toString())
+        lock.withLock {
+            EventBus.getDefault().removeStickyEvent(request)
+            d(TAG, request.toString())
 
-        // A tap on Anuluj is an instruction, not a question: it ends the whole sync, which is what
-        // runTask()'s taskCancelled arm has always intended - that arm simply never fired, because
-        // clearTask() resets the flag before any callback path reaches it.
-        //
-        // Aborting means fetching no further profiles, NOT skipping the wrap-up. Clearing the queue
-        // and letting runTask() fall through to its tail runs SzkolnyTask, the only caller of
-        // setAllNotEmpty() - and ~14 endpoints stamp Metadata's seen/notified from profile.empty, so
-        // skipping it would leave that flag set and make the NEXT sync write every row as
-        // already-seen: no notifications, no unread badges. runTask() always reaches allCompleted()
-        // from here, because the queue is now empty, so the terminal event is still guaranteed.
-        //
-        // try/finally because cancel() reaches Data.saveData(), a multi-DAO flush: it must finish
-        // before the sync is declared over, yet a throw in it must not cost the terminal event -
-        // this ASYNC subscriber would swallow the throw and onDestroy's guard would then suppress
-        // the retry. clearTask() stays after cancel(), because it nulls taskRunning.
-        taskQueue.clear()
-        try {
-            cancelRunningTask()
-        } finally {
-            clearTask()
-            runTask()
+            // A tap on Anuluj is an instruction, not a question: it ends the whole sync, which is what
+            // runTask()'s taskCancelled arm has always intended - that arm simply never fired, because
+            // clearTask() resets the flag before any callback path reaches it.
+            //
+            // Aborting means fetching no further profiles, NOT skipping the wrap-up. Clearing the queue
+            // and letting runTask() fall through to its tail runs SzkolnyTask, the only caller of
+            // setAllNotEmpty() - and ~14 endpoints stamp Metadata's seen/notified from profile.empty, so
+            // skipping it would leave that flag set and make the NEXT sync write every row as
+            // already-seen: no notifications, no unread badges. runTask() always reaches allCompleted()
+            // from here, because the queue is now empty, so the terminal event is still guaranteed.
+            //
+            // try/finally because cancel() reaches Data.saveData(), a multi-DAO flush: it must finish
+            // before the sync is declared over, yet a throw in it must not cost the terminal event -
+            // this ASYNC subscriber would swallow the throw and onDestroy's guard would then suppress
+            // the retry. clearTask() stays after cancel(), because it nulls taskRunning.
+            taskQueue.clear()
+            try {
+                cancelRunningTask()
+            } finally {
+                clearTask()
+                runTask()
+            }
         }
     }
     @Subscribe(sticky = true, threadMode = ThreadMode.ASYNC)
     fun onServiceCloseRequest(request: ServiceCloseRequest) {
-        EventBus.getDefault().removeStickyEvent(request)
-        d(TAG, request.toString())
+        lock.withLock {
+            EventBus.getDefault().removeStickyEvent(request)
+            d(TAG, request.toString())
 
-        serviceClosed = true
-        taskCancelled = true
-        // try/finally, so both properties hold. cancel() reaches Data.saveData(), a multi-DAO flush,
-        // and it must finish before allCompleted() calls stopSelf() and drops the foreground-service
-        // importance - otherwise the sync's own data can still be in flight when the process becomes
-        // evictable. But a throw in that flush must not skip the terminal post: it would be swallowed
-        // here (throwSubscriberException defaults to false) and onDestroy's guard would suppress the
-        // second chance too, because serviceClosed is already true.
-        try {
-            cancelRunningTask()
-        } finally {
-            allCompleted()
+            serviceClosed = true
+            taskCancelled = true
+            // try/finally, so both properties hold. cancel() reaches Data.saveData(), a multi-DAO flush,
+            // and it must finish before allCompleted() calls stopSelf() and drops the foreground-service
+            // importance - otherwise the sync's own data can still be in flight when the process becomes
+            // evictable. But a throw in that flush must not skip the terminal post: it would be swallowed
+            // here (throwSubscriberException defaults to false) and onDestroy's guard would suppress the
+            // second chance too, because serviceClosed is already true.
+            try {
+                cancelRunningTask()
+            } finally {
+                allCompleted()
+            }
         }
     }
 
@@ -659,20 +678,22 @@ class ApiService : Service() {
     }
 
     override fun onDestroy() {
-        d(TAG, "Service destroyed")
-        // The guard reads serviceClosed BEFORE this method sets it. allCompleted() assigns the flag
-        // before it posts, so a false flag here means no terminal event was ever sent - the platform
-        // took the service (FGS reclaim, the Android 15 dataSync budget) and no
-        // consumer will ever be told. Two placements are wrong and both compile:
-        //   - below the assignment: the condition is always false and this does nothing;
-        //   - inside allCompleted(): onApiTask's closed-service guard posts through it for a task
-        //     enqueued into a closing service, and that post is the only thing clearing the spinner
-        //     SyncTrigger turned on eagerly via markRefreshing(). Guarding there trades a silent
-        //     no-op for a permanently stuck spinner.
-        if (!serviceClosed)
-            EventBus.getDefault().postSticky(ApiTaskAllFinishedEvent())
-        serviceClosed = true
-        EventBus.getDefault().unregister(this)
+        lock.withLock {
+            d(TAG, "Service destroyed")
+            // The guard reads serviceClosed BEFORE this method sets it. allCompleted() assigns the flag
+            // before it posts, so a false flag here means no terminal event was ever sent - the platform
+            // took the service (FGS reclaim, the Android 15 dataSync budget) and no
+            // consumer will ever be told. Two placements are wrong and both compile:
+            //   - below the assignment: the condition is always false and this does nothing;
+            //   - inside allCompleted(): onApiTask's closed-service guard posts through it for a task
+            //     enqueued into a closing service, and that post is the only thing clearing the spinner
+            //     SyncTrigger turned on eagerly via markRefreshing(). Guarding there trades a silent
+            //     no-op for a permanently stuck spinner.
+            if (!serviceClosed)
+                EventBus.getDefault().postSticky(ApiTaskAllFinishedEvent())
+            serviceClosed = true
+            EventBus.getDefault().unregister(this)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? {
