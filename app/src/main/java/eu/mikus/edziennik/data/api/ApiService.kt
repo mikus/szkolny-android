@@ -195,7 +195,8 @@ class ApiService : Service() {
      * onRequiresUserAction and the critical arm of onError in taskCallback. It is not the only long
      * hold: runTask() runs task.run() under the lock, and SzkolnyTask - the tail of every queue -
      * does its notification sweep, setAllNotified(true), notificationDao().addAll, setAllNotEmpty()
-     * and PostNotifications synchronously there, so every sync holds the lock across that pipeline.
+     * and PostNotifications (addAll only for a non-empty list) synchronously there, so every sync that
+     * reaches the tail - not a service close - holds the lock across that pipeline.
      * Which is longer has not been measured here. Before the lock onDestroy never waited. Weigh
      * that before adding a tenth lock site, especially one on the main thread.
      */
@@ -489,8 +490,8 @@ class ApiService : Service() {
             // its finally already ran the queue to its end.
             //
             // A task that failed to start will not run, so it is no twin any more. Cleared only while
-            // the mark is still this task's. The condition is not always true: if prepare() threw,
-            // the try never reached its clear and it is; if anything after the try's clear threw -
+            // the mark is still this task's. The condition is not always true: if prepare() threw
+            // without nesting a start, the try never reached its clear and it is; if anything after the try's clear threw -
             // run(), the notification post - the mark is already null and it is false. A start
             // nested inside prepare() (item 146, open) sets the mark but nulls it again before it
             // returns - on its own success path or in its own catch - so the outer frame sees this
