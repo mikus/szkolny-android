@@ -591,10 +591,20 @@ class ApiService : Service() {
      * add here, losing the task with no terminal event - and even a copy of its array could miss a
      * queued twin, because removeAt(0) shifts the array in place while it is copied (measured on JDK 17;
      * the figures are in the message of the commit that made the queue copy-on-write). [lock] now
-     * excludes that CROSS-thread interleaving as well - but not the same-thread one this scan also
-     * meets: a request's equals() can re-enter onApiTask and add to the queue while this very
-     * iterator walks it, and [lock] is reentrant, so it does not stop that. Here the copy-on-write
-     * list is not a second layer, it is the only one (measured, item 125).
+     * excludes that CROSS-thread interleaving - and only that one. It cannot exclude a same-thread
+     * modification of the queue, because it is reentrant: a request's equals(), called from the
+     * scan below, could re-enter onApiTask and add to the queue under this very iterator. No
+     * production request's equals() does, traced: every type in EdziennikTask's request list is
+     * either a plain class, so identity equality, or a data class, and none of the field types a
+     * data one holds overrides equals() - MessageFull, AnnouncementFull, EventFull, LoginStore and
+     * Teacher are all plain classes, FeatureType is an enum, and the rest are String, Int/Long and
+     * Gson's JsonObject. AttachmentGetRequest.owner is typed Any, but every call site passes a
+     * MessageFull or an EventFull (AttachmentsView.init, from MessageReadScreen and
+     * EventDetailsDialog). Only a test request has that equals() - `a queue that changes during the
+     * duplicate scan does not lose the task being enqueued`, which still fails with a
+     * ConcurrentModificationException if this is made a mutableListOf (measured, item 125). So the
+     * copy-on-write list is insurance against that shape rather than against a traced production
+     * path - but in that shape it is the only thing in the way, not a second layer.
      *
      * The check and the add that follows it are one critical section, held by the entry point that
      * called this: two concurrent equal enqueues can no longer both pass it and both be queued, and a
