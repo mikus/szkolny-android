@@ -24,6 +24,7 @@ import org.greenrobot.eventbus.Subscribe
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,6 +32,8 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Pins which task's callbacks [ApiService] obeys, that an enqueue into a closed service is still
@@ -95,6 +98,29 @@ class ApiServiceTaskLifecycleTest {
         var callback: EdziennikCallback? = null
         var runCount = 0
         override fun prepare(app: App) { taskName = "prepare hook $profileId"; onPrepare() }
+        override fun cancel() {}
+        override fun run(app: App, taskCallback: EdziennikCallback) { runCount++; callback = taskCallback }
+    }
+
+    /**
+     * Holds runTask() inside `prepare()` until the test releases it: counts [entered] down on arrival,
+     * then waits on [release] (10 s cap, so a broken test cannot hang the suite). That is the window
+     * between runTask() deciding to start a task and making it the running one, held open so a SECOND
+     * thread can be sent in. Subclasses `EdziennikTask` directly: `ProbeTask` is private and final.
+     */
+    private class LatchedPrepareTask(
+        profileId: Int,
+        request: Any = Any(),
+        private val entered: CountDownLatch,
+        private val release: CountDownLatch,
+    ) : EdziennikTask(profileId, request) {
+        var callback: EdziennikCallback? = null
+        var runCount = 0
+        override fun prepare(app: App) {
+            taskName = "latched prepare $profileId"
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
         override fun cancel() {}
         override fun run(app: App, taskCallback: EdziennikCallback) { runCount++; callback = taskCallback }
     }
@@ -967,6 +993,32 @@ class ApiServiceTaskLifecycleTest {
         } finally {
             unmockkConstructor(EdziennikNotification::class)
         }
+    }
+
+    /* ---------- item 125: two threads ---------- */
+
+    /**
+     * Item 125. `ApiService` has no synchronisation: two threads can both read `taskIsRunning == false`
+     * and both start a task. Thread 1 is held inside A's `prepare()`; thread 2 then enqueues B, which
+     * has nothing to wait on and runs to completion while A is still being started.
+     */
+    @Test fun `a second thread must not start a task while the first is starting one`() {
+        val entered = CountDownLatch(1); val release = CountDownLatch(1); val t2Done = CountDownLatch(1)
+        val a = LatchedPrepareTask(PROFILE_A, Any(), entered, release)
+        val b = ProbeTask(PROFILE_B, Any(), completeOnRun = false)
+        val t1 = Thread { service.onApiTask(a) }
+        t1.start()
+        assertTrue("fixture: thread 1 must reach A's prepare()", entered.await(10, TimeUnit.SECONDS))
+        val t2 = Thread { service.onApiTask(b); t2Done.countDown() }
+        t2.start()
+        val finishedWhileHeld = t2Done.await(3, TimeUnit.SECONDS)
+        val bRunsWhileHeld = b.runCount
+        release.countDown(); t1.join(10_000); t2.join(10_000)
+        assertEquals(
+            "a task must not be started while another thread is starting one" +
+                " (thread 2 ran to completion while thread 1 held the start: $finishedWhileHeld)",
+            0, bRunsWhileHeld,
+        )
     }
 
     private companion object {
