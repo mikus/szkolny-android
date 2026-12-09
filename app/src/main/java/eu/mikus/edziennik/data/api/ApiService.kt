@@ -129,13 +129,16 @@ class ApiService : Service() {
 
     private var szkolnyTaskFinished = false
     /**
-     * Copy-on-write, kept as defence in depth. It was needed when the queue was read and written on
-     * different threads (EventBus ASYNC, task callbacks) with nothing between them: an ArrayList's
-     * removeAt(0) shifts its array while another thread copies it, and the copy can miss a task
-     * that never left the queue - measured, see [isQueuedOrRunning]. Every access now happens with
-     * [lock] held, which closes that race by itself (item 125); the copy-on-write list stays
-     * because it costs nothing at this size and keeps a read that ever escaped the lock on one
-     * whole version of the queue.
+     * Copy-on-write, and still load-bearing. It was first needed when the queue was read and
+     * written on different threads (EventBus ASYNC, task callbacks) with nothing between them: an
+     * ArrayList's removeAt(0) shifts its array while another thread copies it, and the copy can
+     * miss a task that never left the queue - measured, see [isQueuedOrRunning]. Every access now
+     * happens with [lock] held, which closes that CROSS-thread race by itself (item 125) - and
+     * only that one. [lock] is reentrant, so the twin scan in [isQueuedOrRunning] can still be
+     * re-entered on its own thread, from a request's equals(), and the queue modified under the
+     * iterator it is walking. As a mutableListOf that throws ConcurrentModificationException and
+     * loses the task being enqueued: `a queue that changes during the duplicate scan does not lose
+     * the task being enqueued` still fails against that mutant (measured, item 125).
      */
     private val taskQueue = CopyOnWriteArrayList<IApiTask>()
     private val errorList = mutableListOf<ApiError>()
@@ -588,7 +591,10 @@ class ApiService : Service() {
      * add here, losing the task with no terminal event - and even a copy of its array could miss a
      * queued twin, because removeAt(0) shifts the array in place while it is copied (measured on JDK 17;
      * the figures are in the message of the commit that made the queue copy-on-write). [lock] now
-     * excludes that interleaving as well; the copy-on-write list is the second layer.
+     * excludes that CROSS-thread interleaving as well - but not the same-thread one this scan also
+     * meets: a request's equals() can re-enter onApiTask and add to the queue while this very
+     * iterator walks it, and [lock] is reentrant, so it does not stop that. Here the copy-on-write
+     * list is not a second layer, it is the only one (measured, item 125).
      *
      * The check and the add that follows it are one critical section, held by the entry point that
      * called this: two concurrent equal enqueues can no longer both pass it and both be queued, and a
