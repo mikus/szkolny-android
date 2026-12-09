@@ -491,16 +491,16 @@ class ApiService : Service() {
             //
             // A task that failed to start will not run, so it is no twin any more. Cleared only while
             // the mark is still this task's. The condition is not always true: if prepare() threw
-            // without nesting a start, the try never reached its clear and it is; if anything after the try's clear threw -
-            // run(), the notification post - the mark is already null and it is false. A start
-            // nested inside prepare() (item 146, open) sets the mark but nulls it again before it
-            // returns - on its own success path or in its own catch - so the outer frame sees this
-            // task's mark or null, never the nested task's. In every reachable state an unguarded
-            // clear would therefore do the same, and both guards, this one and the try's, are kept
-            // defensively against a start that nests without clearing, not because a wipe is
-            // reachable today. [lock] removed another thread's runTask() as a cause. If deleting
-            // both guards ever turns a test red, that reasoning is wrong and a reachable state
-            // exists in which the mark is another task's.
+            // without nesting a start, the try never reached its clear and it is; if anything after
+            // the try's clear threw - run(), the notification post - the mark is already null and
+            // it is false. A start nested inside prepare() (item 146, open) sets the mark but nulls
+            // it again before it returns - on its own success path or in its own catch - so the
+            // outer frame sees this task's mark or null, never the nested task's. In every
+            // reachable state an unguarded clear would therefore do the same, and both guards, this
+            // one and the try's, are kept defensively against a start that nests without clearing,
+            // not because a wipe is reachable today. [lock] removed another thread's runTask() as a
+            // cause. If deleting both guards ever turns a test red, that reasoning is wrong and a
+            // reachable state exists in which the mark is another task's.
             if (taskStarting === task)
                 taskStarting = null
             if (callbackOwner === task || !(taskIsRunning || serviceClosed))
