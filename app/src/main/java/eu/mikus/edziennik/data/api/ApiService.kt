@@ -200,8 +200,13 @@ class ApiService : Service() {
      * does its notification sweep, setAllNotified(true), notificationDao().addAll, setAllNotEmpty()
      * and PostNotifications (addAll only for a non-empty list) synchronously there, so every sync that
      * reaches the tail - not a service close - holds the lock across that pipeline.
-     * Which is longer has not been measured here. Before the lock onDestroy never waited. Weigh
-     * that before adding a tenth lock site, especially one on the main thread.
+     * Which is longer was measured, on a device (item 125): the flush is 39.2 ms median and
+     * 142.8 ms max (n=16), the SzkolnyTask pipeline 10.8 ms median and 32.9 ms max (n=5), so the
+     * flush dominates roughly 4:1 on both - but that run had the radio off, which is not neutral
+     * between the two paths: nothing was fetched, so saveData() wrote back less than it would and
+     * SzkolnyTask had no new rows to notify on. The ratio is bounded in neither direction; it is a
+     * shape, not a constant. Before the lock onDestroy never waited. Weigh that before adding a
+     * tenth lock site, especially one on the main thread.
      */
     private val lock = ReentrantLock()
     private var taskProgress = -1f
