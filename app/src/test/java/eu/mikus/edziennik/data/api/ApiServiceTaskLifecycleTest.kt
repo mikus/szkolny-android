@@ -23,6 +23,7 @@ import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -115,15 +116,15 @@ class ApiServiceTaskLifecycleTest {
         private val entered: CountDownLatch,
         private val release: CountDownLatch,
     ) : EdziennikTask(profileId, request) {
-        var callback: EdziennikCallback? = null
-        var runCount = 0
         override fun prepare(app: App) {
             taskName = "latched prepare $profileId"
             entered.countDown()
             release.await(10, TimeUnit.SECONDS)
         }
         override fun cancel() {}
-        override fun run(app: App, taskCallback: EdziennikCallback) { runCount++; callback = taskCallback }
+        // Records nothing: every test that uses this class asserts on the OTHER thread's task, never
+        // on this one's callback or run count.
+        override fun run(app: App, taskCallback: EdziennikCallback) {}
     }
 
     /**
@@ -1050,6 +1051,11 @@ class ApiServiceTaskLifecycleTest {
      *
      * A pin, not a reproduction: unserialised, both threads have to reach the check before either adds
      * to the queue, which the barrier makes likelier but not certain.
+     *
+     * The queue assertion is the one that bites, and the run counts alone do not: delete the dedupe
+     * and the loser is still never RUN - it is appended to the queue and runTask() returns at
+     * `taskIsRunning`, because the winner is still running and nothing here drains it. The run counts
+     * stay 1 and the terminal count stays 0; only the twin sitting in the queue shows the loss.
      */
     @Test fun `two threads enqueuing an equal sync queue it once`() {
         val barrier = CyclicBarrier(2)
@@ -1070,6 +1076,7 @@ class ApiServiceTaskLifecycleTest {
 
         assertEquals("two concurrent equal syncs must be run once", 1, one.runCount + two.runCount)
         assertEquals("the service was still open, so the drop is the dedupe's", 0, events.allFinished)
+        assertEquals("and no twin is left queued behind the one that runs", emptyList<Any?>(), queuedTasks())
     }
 
     /**
@@ -1102,13 +1109,26 @@ class ApiServiceTaskLifecycleTest {
         val t1Done = CountDownLatch(1); val t2Done = CountDownLatch(1)
         val hold = OnFirstFinished { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
         EventBus.getDefault().register(hold)
+        // Constructed here, not in the thread: a class load inside the thread body would be one more
+        // reason for it to sit in a non-RUNNABLE state, and the park below is read as "on the lock".
+        val cancelRequest = TaskCancelRequest(-1)
+        val t2AtCancel = CountDownLatch(1)
         val t1 = daemon { holder.callback!!.onCompleted(); t1Done.countDown() }
-        val t2 = daemon { service.onTaskCancelRequest(TaskCancelRequest(-1)); t2Done.countDown() }
+        val t2 = daemon { t2AtCancel.countDown(); service.onTaskCancelRequest(cancelRequest); t2Done.countDown() }
         var cancelRanWhileHeld = false
+        var t2ParkedOnLock = false
         try {
             t1.start()
             assertTrue("fixture: thread 1 must be parked mid-chain", entered.await(10, TimeUnit.SECONDS))
             t2.start()
+            assertTrue("fixture: thread 2 must reach the cancel", t2AtCancel.await(10, TimeUnit.SECONDS))
+            // onTaskCancelRequest takes the lock as its first act, so once thread 2 is past the latch
+            // WAITING means parked on it. Bounded; a host too loaded to get there leaves this false
+            // and the overlap fixture below says so instead of the test passing vacuously.
+            val deadline = System.currentTimeMillis() + 5_000
+            while (t2.state != Thread.State.WAITING && System.currentTimeMillis() < deadline)
+                Thread.sleep(5)
+            t2ParkedOnLock = t2.state == Thread.State.WAITING
             cancelRanWhileHeld = t2Done.await(1, TimeUnit.SECONDS)
         } finally {
             // Idempotent, and on the fixture-failure path it frees thread 1 before the next test.
@@ -1120,8 +1140,16 @@ class ApiServiceTaskLifecycleTest {
         assertTrue("fixture: thread 1 must finish its chain", t1Done.await(10, TimeUnit.SECONDS))
         assertTrue("fixture: thread 2 must finish its cancel", t2Done.await(10, TimeUnit.SECONDS))
 
-        val held = "(the cancel ran while the chain held the service: $cancelRanWhileHeld)"
+        val held = "(the cancel ran while the chain held the service: $cancelRanWhileHeld," +
+            " thread 2 parked on the lock: $t2ParkedOnLock)"
+        // The overlap this test is built on, asserted rather than merely reported: thread 2 was inside
+        // onTaskCancelRequest while thread 1 held the chain - parked on the lock if the service takes
+        // one, through to the end if it does not. Both false means thread 2 never got there and
+        // everything below would be vacuous.
+        assertTrue("fixture: the cancel must overlap the chain $held", t2ParkedOnLock || cancelRanWhileHeld)
+
         assertEquals("one ending, one terminal event $held", 1, events.allFinished)
+        assertFalse("the cancel must not run while the chain holds the service $held", cancelRanWhileHeld)
         assertEquals(
             "the chain must run whole: a cancel must not clear the queue inside it $held",
             listOf(1, 1, 1), listOf(one.runCount, two.runCount, three.runCount),
@@ -1204,27 +1232,51 @@ class ApiServiceTaskLifecycleTest {
     }
 
     /**
-     * runTask()'s catch reports a throw from prepare() and drains the sync, all inside onApiTask's
-     * `withLock` - which releases in a `finally`. Nothing pinned that release, and a hand-rolled
-     * lock()/unlock() pair in its place would hang every later caller. A second onApiTask, from another
-     * thread so that it has to take the lock itself, must still run: here into the closed-service arm
-     * the drain left behind, which answers it with a terminal event of its own.
+     * `withLock` releases in a `finally`; a hand-rolled lock()/unlock() pair in its place would hang
+     * every later caller when something throws out of the body. Nothing pinned that.
+     *
+     * A throw from prepare() on its own does NOT reach the boundary: runTask()'s own
+     * `catch (e: Exception)` handles it, and its handler - onError's critical arm, then clearTask() and
+     * runTask() in a finally - returns normally, so nothing crosses `withLock` and a leaked lock would
+     * be invisible. So the test makes the REPORTING throw too: `setCriticalError()` is made to fail,
+     * which escapes the critical arm's finally, escapes runTask(), and escapes onApiTask - the
+     * `isFailure` fixture is what proves it got out. Nothing a test can reach throws there in
+     * production, so the notification is made to throw with mockk, which is why the service is rebuilt
+     * here: its notification is constructed in onCreate(). Same technique as `a throw while the next
+     * task is being started fails that task, not the sync`.
+     *
+     * That throw also skips the clearTask()/runTask() that would have ended the sync, so the service is
+     * left OPEN with nothing running - and the second enqueue is run for real rather than answered by
+     * the closed-service arm.
      *
      * Bounded, and the thread is a daemon: a lock left held must fail an assertion, not hang the suite.
      */
     @Test fun `a throw from prepare releases the lock`() {
-        listen()
-        runCatching {
-            service.onApiTask(PrepareHookTask(PROFILE_A) { throw IllegalStateException("simulated Room failure") })
+        controller.destroy()
+        EventBus.getDefault().removeAllStickyEvents()
+        mockkConstructor(EdziennikNotification::class)
+        try {
+            every { anyConstructed<EdziennikNotification>().setCriticalError() } throws
+                IllegalStateException("simulated notification failure")
+            controller = Robolectric.buildService(ApiService::class.java).create()
+            listen()
+
+            val escaped = runCatching {
+                service.onApiTask(PrepareHookTask(PROFILE_A) { throw IllegalStateException("simulated Room failure") })
+            }
+
+            assertTrue("fixture: the report's own throw must escape onApiTask's withLock", escaped.isFailure)
+            assertEquals("fixture: the prepare throw is reported as the service's own", listOf<Int?>(-1), events.errors)
+
+            val again = ProbeTask(PROFILE_B)
+            val done = CountDownLatch(1)
+            daemon { service.onApiTask(again); done.countDown() }.start()
+
+            assertTrue("a throw out of the lock must not leave it held", done.await(10, TimeUnit.SECONDS))
+            assertEquals("and the enqueue that took the lock next must have run", 1, again.runCount)
+        } finally {
+            unmockkConstructor(EdziennikNotification::class)
         }
-        assertEquals("fixture: the throw is reported as the service's own", listOf<Int?>(-1), events.errors)
-        assertEquals("fixture: and it drains the sync, closing the service", 1, events.allFinished)
-
-        val done = CountDownLatch(1)
-        daemon { service.onApiTask(ProbeTask(PROFILE_B)); done.countDown() }.start()
-
-        assertTrue("a throw from prepare must not leave the lock held", done.await(10, TimeUnit.SECONDS))
-        assertEquals("and that enqueue must have run: the closed service answers it", 2, events.allFinished)
     }
 
     private companion object {
