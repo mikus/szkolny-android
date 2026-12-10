@@ -1044,8 +1044,9 @@ class ApiServiceTaskLifecycleTest {
     /* ---------- item 125: the properties the lock must not break ---------- */
 
     /**
-     * `ApiService.isQueuedOrRunning`'s KDoc says two concurrent equal enqueues can both pass the twin
-     * check and both be queued; serialised, they cannot. Neither task completes, so whichever thread
+     * Before [ApiService]'s lock, two concurrent equal enqueues could both pass the twin check and
+     * both be queued; serialised, they cannot - `ApiService.isQueuedOrRunning`'s KDoc now records
+     * that the check and the add it guards are one critical section. Neither task completes, so whichever thread
      * takes the lock first leaves the service OPEN and its task the owner - the loser is dropped by the
      * dedupe, not by onApiTask's closed-service arm, which is what the terminal-event count pins.
      *

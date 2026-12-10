@@ -192,8 +192,9 @@ class ApiService : Service() {
      * Reentrant because a task calls back synchronously on the thread that is running it, so the
      * callbackFor sites re-enter: runTask() -> task.run() -> callback -> onCompleted -> clearTask() ->
      * runTask(). (onApiTask is ThreadMode.ASYNC, so an enqueue posted through EventBus runs on a pool
-     * thread and waits for the lock; the pinned nested start below calls onApiTask directly on one
-     * thread, and no production path to it has been traced.)
+     * thread and waits for the lock; the nested start pinned by `a task enqueued from inside prepare
+     * still starts nested`, in ApiServiceTaskLifecycleTest and not in this file, calls onApiTask
+     * directly on one thread, and no production path to it has been traced.)
      *
      * It orders this service's transitions only. It does not make Data.saveData() atomic, does not
      * make the provider layer thread-safe, and a task enqueued from inside prepare() on the same
