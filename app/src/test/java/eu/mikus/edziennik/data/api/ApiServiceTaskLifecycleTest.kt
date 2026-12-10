@@ -249,9 +249,9 @@ class ApiServiceTaskLifecycleTest {
             it.get(service) as List<*>
         }
 
-    /** The service's lock. Reflection for the reason [queuedTasks] gives: it is private - and the
-     *  overlap gate in the onDestroy test must ask the LOCK who is queued on it, because a thread state
-     *  would also be satisfied by a thread waiting for something else entirely. */
+    /** The service's lock. Reflection for the reason [queuedTasks] gives: it is private - and the two
+     *  overlap gates in this file must ask the LOCK who is queued on it, because a thread state would
+     *  also be satisfied by a thread waiting for something else entirely. */
     private fun serviceLock(): ReentrantLock =
         ApiService::class.java.getDeclaredField("lock").let {
             it.isAccessible = true
@@ -1104,6 +1104,28 @@ class ApiServiceTaskLifecycleTest {
      * Unserialised, the cancel runs while thread 1 is parked: it clears the queue - so none of the
      * three ever runs - and drains to allCompleted(), and thread 1's resumed runTask() then posts a
      * second terminal event.
+     *
+     * THE OVERLAP IS ASKED OF THE LOCK, NOT OF THE THREAD (item 156). `hasQueuedThread(t2)` is true
+     * only while thread 2 is blocked acquiring THIS lock. The gate it replaced read
+     * `t2.state == Thread.State.WAITING`, which is true for a thread waiting on ANYTHING; that was
+     * sound only because of how this fixture happens to be built - thread 2 does exactly one thing
+     * after the latch, and that method's first statement takes the lock - so it argued from the body
+     * below rather than from the assertion. The two gates agree on every lock-removal mutant measured
+     * - false together where the service takes no lock at all, so that the second disjunct carries the
+     * overlap, and true together where thread 2 ends up blocked on a lock still held elsewhere - so the
+     * change moves no mutant's kill path; what it buys is that a TRUE first disjunct now means what it
+     * says, whatever the body below is later changed to. Measured, not argued: a fixture-drift
+     * mutant that parks thread 2 on an unrelated latch and runs the cancel only after the chain has
+     * finished - no overlap whatever - passed this test with the thread-state gate and reddens it here.
+     *
+     * The poll below is safe for a DIFFERENT reason than the onDestroy test's. There the observer
+     * (thread 1) HELD the lock, so the window could not close under it. Here the observer is main and
+     * holds nothing: the window is held open by a THIRD thread - thread 1, parked in the hold with the
+     * lock held until the release in main's finally, which runs after the poll - and is bounded at 10 s
+     * by thread 1's own `release.await`, against 5 s of polling plus a 1 s wait. The poll cannot simply
+     * be deleted either: `t2AtCancel` counts down BEFORE `onTaskCancelRequest`, so there is a real
+     * interval in which thread 2 is past the latch and not yet queued, and that interval is what it
+     * absorbs.
      */
     @Test fun `a cancel from another thread does not interleave with a synchronous chain`() {
         val holder = ProbeTask(PROFILE_A)
@@ -1120,26 +1142,35 @@ class ApiServiceTaskLifecycleTest {
         val t1Done = CountDownLatch(1); val t2Done = CountDownLatch(1)
         val hold = OnFirstFinished { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
         EventBus.getDefault().register(hold)
-        // Constructed here, not in the thread: a class load inside the thread body would be one more
-        // reason for it to sit in a non-RUNNABLE state, and the park below is read as "on the lock".
+        // Constructed here, not in the thread, so that the interval the poll below must absorb - past
+        // the latch, not yet queued on the lock - stays short. Its older reason, that a class load in
+        // the thread body is one more reason for a thread to sit in a non-RUNNABLE state, died with
+        // the thread-state gate (item 156); the hoist is kept for the reason that is left.
         val cancelRequest = TaskCancelRequest(-1)
         val t2AtCancel = CountDownLatch(1)
         val t1 = daemon { holder.callback!!.onCompleted(); t1Done.countDown() }
         val t2 = daemon { t2AtCancel.countDown(); service.onTaskCancelRequest(cancelRequest); t2Done.countDown() }
+        // Read on main, before the poll: the gate needs the lock itself, not a way to find it, and
+        // ServiceController.get() is not documented thread-safe.
+        val lock = serviceLock()
         var cancelRanWhileHeld = false
-        var t2ParkedOnLock = false
+        var t2QueuedOnLock = false
+        var t2State: Thread.State? = null
         try {
             t1.start()
             assertTrue("fixture: thread 1 must be parked mid-chain", entered.await(10, TimeUnit.SECONDS))
             t2.start()
             assertTrue("fixture: thread 2 must reach the cancel", t2AtCancel.await(10, TimeUnit.SECONDS))
-            // onTaskCancelRequest takes the lock as its first act, so once thread 2 is past the latch
-            // WAITING means parked on it. Bounded; a host too loaded to get there leaves this false
-            // and the overlap fixture below says so instead of the test passing vacuously.
+            // Sticky: the recorded value is the one that satisfied the loop, not a second read of a
+            // window that may have moved since. Bounded on purpose - a host too loaded to get there
+            // leaves this false and the overlap fixture below says so instead of the test passing
+            // vacuously. The KDoc says why 5 s of polling is safe from main and why it is needed.
             val deadline = System.currentTimeMillis() + 5_000
-            while (t2.state != Thread.State.WAITING && System.currentTimeMillis() < deadline)
-                Thread.sleep(5)
-            t2ParkedOnLock = t2.state == Thread.State.WAITING
+            while (!t2QueuedOnLock && System.currentTimeMillis() < deadline) {
+                t2QueuedOnLock = lock.hasQueuedThread(t2)
+                if (!t2QueuedOnLock) Thread.sleep(5)
+            }
+            t2State = t2.state
             cancelRanWhileHeld = t2Done.await(1, TimeUnit.SECONDS)
         } finally {
             // Idempotent, and on the fixture-failure path it frees thread 1 before the next test.
@@ -1152,12 +1183,16 @@ class ApiServiceTaskLifecycleTest {
         assertTrue("fixture: thread 2 must finish its cancel", t2Done.await(10, TimeUnit.SECONDS))
 
         val held = "(the cancel ran while the chain held the service: $cancelRanWhileHeld," +
-            " thread 2 parked on the lock: $t2ParkedOnLock)"
+            " thread 2 queued on the service's lock: $t2QueuedOnLock, its state then: $t2State)"
         // The overlap this test is built on, asserted rather than merely reported: thread 2 was inside
-        // onTaskCancelRequest while thread 1 held the chain - parked on the lock if the service takes
+        // onTaskCancelRequest while thread 1 held the chain - queued on the lock if the service takes
         // one, through to the end if it does not. Both false means thread 2 never got there and
-        // everything below would be vacuous.
-        assertTrue("fixture: the cancel must overlap the chain $held", t2ParkedOnLock || cancelRanWhileHeld)
+        // everything below would be vacuous. The disjunction is load-bearing: a service that takes no
+        // lock queues nobody, so the second disjunct is the only one a lock-removal mutant can satisfy,
+        // and dropping it would make those mutants die HERE - a fixture failure reads "bad host" - in
+        // place of the behaviour assertions below. t2State is reported and never asserted; it is the
+        // diagnostic the old gate used as its proposition.
+        assertTrue("fixture: the cancel must overlap the chain $held", t2QueuedOnLock || cancelRanWhileHeld)
 
         assertEquals("one ending, one terminal event $held", 1, events.allFinished)
         assertFalse("the cancel must not run while the chain holds the service $held", cancelRanWhileHeld)
