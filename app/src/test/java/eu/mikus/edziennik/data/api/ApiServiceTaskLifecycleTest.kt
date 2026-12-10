@@ -36,6 +36,7 @@ import org.robolectric.annotation.Config
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Pins which task's callbacks [ApiService] obeys, that an enqueue into a closed service is still
@@ -246,6 +247,15 @@ class ApiServiceTaskLifecycleTest {
         ApiService::class.java.getDeclaredField("taskQueue").let {
             it.isAccessible = true
             it.get(service) as List<*>
+        }
+
+    /** The service's lock. Reflection for the reason [queuedTasks] gives: it is private - and the
+     *  overlap gate in the onDestroy test must ask the LOCK who is queued on it, because a thread state
+     *  would also be satisfied by a thread waiting for something else entirely. */
+    private fun serviceLock(): ReentrantLock =
+        ApiService::class.java.getDeclaredField("lock").let {
+            it.isAccessible = true
+            it.get(service) as ReentrantLock
         }
 
     /** Starts [old], then lets it go silent past the 30 s freeze limit and enqueues [replacement],
@@ -1171,39 +1181,77 @@ class ApiServiceTaskLifecycleTest {
      *
      * Parked in the Finished post rather than in a [LatchedPrepareTask]'s prepare(): a hold in prepare()
      * leaves a task that will run and keep the service open, so thread 1 never reaches allCompleted()
-     * and neither version posts twice. The releaser's sleep only widens the overlap - too short loses
-     * the race and makes the CONTROL green; it cannot fail a service that holds the lock.
+     * and neither version posts twice.
+     *
+     * THE OVERLAP IS ASSERTED, NOT TIMED (item 154). Thread 1 leaves the hold only once it has SEEN main
+     * queued on the service's lock, so the release is CAUSED by the overlap instead of racing it. The
+     * gate asserts exactly `lock.hasQueuedThread(main)`: that main is blocked acquiring THIS lock, not
+     * merely that main is not running, so no other reason for main to be unavailable can satisfy it. It
+     * does NOT say where inside onDestroy main had got to - only that the acquisition had not yet
+     * succeeded while thread 1 held the lock, which is the thing that matters, because thread 1 writes
+     * `serviceClosed` before it releases. Main does exactly one thing after the latch, so within this
+     * fixture "queued on the lock" means "inside onDestroy, above the read". The 5 s poll is bounded on
+     * purpose: a service whose onDestroy never takes the lock expires it, leaves the flag false and
+     * reddens the gate, instead of hanging the suite.
+     *
+     * The version before item 154 had no gate at all. A fixed 300 ms releaser produced the overlap and
+     * `destroyMs` was measured but never asserted, so a main descheduled past that sleep made onDestroy
+     * take an UNCONTENDED lock and the test passed with the lock removed from onDestroy too - a vacuous
+     * pass, which is worse than a flake because nothing signals it, and likeliest on exactly the loaded
+     * hosts where the pin matters. The item 125 record's disclosure #9 argued this the wrong way round:
+     * "the sleep only widens the overlap - too short loses the race and makes the CONTROL green; it
+     * cannot fail a service that holds the lock". Both halves of that are true and the conclusion drawn
+     * from them is not, because the direction that matters is the other one - the fixed run cannot go
+     * red, but the MUTANT run can go green. Measured rather than argued: with main delayed 1 s, that
+     * version passed both with and without the lock on onDestroy.
      */
     @Test fun `onDestroy does not post a second terminal event for a sync that is ending`() {
         val task = ProbeTask(PROFILE_A)
         service.onApiTask(task)
         listen()
 
-        val entered = CountDownLatch(1); val release = CountDownLatch(1); val t1Done = CountDownLatch(1)
-        val hold = OnFirstFinished { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+        val entered = CountDownLatch(1); val t1Done = CountDownLatch(1)
+        // Both read on main, before the thread that uses them exists: the hold needs the lock itself,
+        // not a way to find it, and ServiceController.get() is not documented thread-safe.
+        val lock = serviceLock()
+        val main = Thread.currentThread()
+        var mainQueuedOnLock = false
+        var mainState: Thread.State? = null
+        // Thread 1 holds that lock here, inside the post of the task's Finished event, and leaves only
+        // once main is queued on it - or once the poll expires, which is what makes the gate falsifiable
+        // rather than a hang.
+        val hold = OnFirstFinished {
+            entered.countDown()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (!mainQueuedOnLock && System.currentTimeMillis() < deadline) {
+                mainQueuedOnLock = lock.hasQueuedThread(main)
+                if (!mainQueuedOnLock) Thread.sleep(5)
+            }
+            mainState = main.state
+        }
         EventBus.getDefault().register(hold)
         val t1 = daemon { task.callback!!.onCompleted(); t1Done.countDown() }
-        val releaser = daemon { Thread.sleep(300); release.countDown() }
         var destroyMs = 0L
         try {
             t1.start()
             assertTrue("fixture: thread 1 must be parked in the ending sync", entered.await(10, TimeUnit.SECONDS))
-            releaser.start()
             val start = System.currentTimeMillis()
             controller.destroy()
             destroyMs = System.currentTimeMillis() - start
         } finally {
-            release.countDown()
             t1.join(10_000)
-            releaser.join(10_000)
             EventBus.getDefault().unregister(hold)
         }
         assertTrue("fixture: thread 1 must end its sync", t1Done.await(10, TimeUnit.SECONDS))
 
-        assertEquals(
-            "one terminal event for a sync that ended on another thread (onDestroy waited ${destroyMs}ms)",
-            1, events.allFinished,
-        )
+        // mainQueuedOnLock and mainState are written by thread 1 and read here after its join(), which
+        // is the happens-before edge; destroyMs is main's own.
+        val held = "(onDestroy waited ${destroyMs}ms, main queued on the service's lock: $mainQueuedOnLock," +
+            " main's state when thread 1 let go: $mainState)"
+        // The overlap this test is built on, asserted rather than merely reported. False means onDestroy
+        // never blocked while the ending sync held the service, and everything below it is vacuous.
+        assertTrue("fixture: onDestroy must reach the lock while the ending sync still holds it $held", mainQueuedOnLock)
+        assertEquals("one terminal event for a sync that ended on another thread $held", 1, events.allFinished)
     }
 
     /**
