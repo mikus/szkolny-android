@@ -1114,18 +1114,21 @@ class ApiServiceTaskLifecycleTest {
      * - false together where the service takes no lock at all, so that the second disjunct carries the
      * overlap, and true together where thread 2 ends up blocked on a lock still held elsewhere - so the
      * change moves no mutant's kill path; what it buys is that a TRUE first disjunct now means what it
-     * says, whatever the body below is later changed to. Measured, not argued: a fixture-drift
-     * mutant that parks thread 2 on an unrelated latch and runs the cancel only after the chain has
-     * finished - no overlap whatever - passed this test with the thread-state gate and reddens it here.
+     * says, whatever the body below is later changed to. Measured, not argued: a fixture-drift mutant
+     * that parks thread 2 on an unrelated latch, so that nothing is queued on the lock for the whole
+     * of the window this gate samples, passed this test with the thread-state gate and reddens it here.
      *
      * The poll below is safe for a DIFFERENT reason than the onDestroy test's. There the observer
      * (thread 1) HELD the lock, so the window could not close under it. Here the observer is main and
      * holds nothing: the window is held open by a THIRD thread - thread 1, parked in the hold with the
-     * lock held until the release in main's finally, which runs after the poll - and is bounded at 10 s
-     * by thread 1's own `release.await`, against 5 s of polling plus a 1 s wait. The poll cannot simply
-     * be deleted either: `t2AtCancel` counts down BEFORE `onTaskCancelRequest`, so there is a real
-     * interval in which thread 2 is past the latch and not yet queued, and that interval is what it
-     * absorbs.
+     * lock held until the release in main's finally, which runs after the poll. That window is bounded
+     * at 10 s by thread 1's own `release.await`, and main spends its `t2AtCancel.await` from the same
+     * clock before the 5 s of polling and the 1 s wait - so the margin is comfortable rather than
+     * proven, and a host slow enough to spend seconds between the two latches would redden the gate
+     * rather than pass it. The poll cannot simply be deleted: `t2AtCancel` counts down BEFORE
+     * `onTaskCancelRequest`, so there is a real interval in which thread 2 is past the latch and not
+     * yet queued. Measured - replacing the loop with a single read reddens this gate with thread 2
+     * still RUNNABLE.
      */
     @Test fun `a cancel from another thread does not interleave with a synchronous chain`() {
         val holder = ProbeTask(PROFILE_A)
@@ -1138,6 +1141,16 @@ class ApiServiceTaskLifecycleTest {
         service.onApiTask(three)
         listen()
 
+        // Read on main, and BEFORE the register below. The gate needs the lock itself, not a way to
+        // find it, and ServiceController.get() is not documented thread-safe - but the ORDER is the
+        // load-bearing part: serviceLock() can throw (a lock whose runtime type is not ReentrantLock
+        // makes its cast fail, which is exactly what item 125's L5 mutant produces), and a throw after
+        // the register would leak `hold`, because the unregister lives in the finally of a try this
+        // has not entered yet. Measured: with serviceLock() forced to throw from below the register,
+        // `a profile list delivered twice syncs each profile once` went from 0.01 s to 10.05 s - the
+        // leaked subscriber's own release.await, charged to an unrelated test. The onDestroy test
+        // reads the lock before its register for the same reason.
+        val lock = serviceLock()
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
         val t1Done = CountDownLatch(1); val t2Done = CountDownLatch(1)
         val hold = OnFirstFinished { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
@@ -1150,9 +1163,6 @@ class ApiServiceTaskLifecycleTest {
         val t2AtCancel = CountDownLatch(1)
         val t1 = daemon { holder.callback!!.onCompleted(); t1Done.countDown() }
         val t2 = daemon { t2AtCancel.countDown(); service.onTaskCancelRequest(cancelRequest); t2Done.countDown() }
-        // Read on main, before the poll: the gate needs the lock itself, not a way to find it, and
-        // ServiceController.get() is not documented thread-safe.
-        val lock = serviceLock()
         var cancelRanWhileHeld = false
         var t2QueuedOnLock = false
         var t2State: Thread.State? = null
